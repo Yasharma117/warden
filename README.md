@@ -349,9 +349,18 @@ the screen whose entire claim is tamper-evidence. The same missing lock meant
 two identical proposals arriving together both cleared the duplicate check and
 both authorised. Both are fixed and both have a test in `test_stress.py`.
 
-What remains true, and is the honest version of the original claim: the lock is
-per-process. The chain holds for one engine and would not survive
-`uvicorn --workers 2` — that needs an advisory file lock or SQLite.
+That fix was itself per-process — a thread lock, invisible to a second worker —
+and it was reproduced before it was replaced: eight processes appending broke the
+chain three runs in three, and eight processes released together on one basket
+authorised it 4, 5, 5, 4 and 1 times. The lock is now a thread lock plus an
+exclusive `flock`, reads snapshot the file under it, and both races have a
+cross-process test in `test_stress.py` that failed first.
+
+What remains true: that holds for one host and one filesystem, not across
+machines. And the ledger surviving `--workers 2` is not the app surviving it —
+grants, rule edits and lists live in each worker's memory, loaded at startup, so
+a grant minted in one worker is unknown to the other. It runs as one worker until
+that state is shared.
 
 ## Status
 

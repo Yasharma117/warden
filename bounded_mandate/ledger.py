@@ -15,12 +15,18 @@ import json
 import os
 import threading
 from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 GENESIS_HASH = "0" * 64
+
+try:  # POSIX. Windows has no flock; see `_ChainLock`.
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,53 @@ class ChainBroken(Exception):
     """Raised when the ledger's hash chain does not verify."""
 
 
+class _ChainLock(AbstractContextManager):
+    """Reentrant inside a process, exclusive across processes.
+
+    The two halves are different mechanisms because neither does both. A
+    `threading.RLock` excludes threads and is invisible to another process, so
+    under `uvicorn --workers 2` each worker serialised only itself: eight
+    processes appending broke the chain three runs in three, and eight
+    processes racing one basket authorised it up to five times. `flock` is the
+    reverse — it excludes processes, but it belongs to an open file, so two
+    threads sharing one would both "hold" it.
+
+    So the thread lock goes first, and the file lock is taken only when a
+    thread enters at depth zero. Nested entry — `decide` holding the lock
+    around `append`, which takes it again — never touches the file.
+
+    A sidecar file rather than the ledger itself, so resetting or replacing
+    the ledger cannot drop a lock somebody is holding.
+
+    ponytail: one host, one filesystem. `flock` is not dependable over NFS and
+    means nothing across machines; a second host needs a database, not this.
+    Windows gets the thread half only.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._threads = threading.RLock()
+        self._depth = 0
+        self._held = None
+
+    def __enter__(self) -> _ChainLock:
+        self._threads.acquire()
+        if self._depth == 0 and fcntl is not None:
+            held = self._path.open("a")
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self._held = held
+        self._depth += 1
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._held is not None:
+            fcntl.flock(self._held, fcntl.LOCK_UN)
+            self._held.close()
+            self._held = None
+        self._threads.release()
+
+
 class Ledger:
     """A hash-chained JSONL ledger.
 
@@ -59,9 +112,9 @@ class Ledger:
     one request is enough. Since `/api/home` renders `chain_intact`, the failure
     mode was the tamper-evidence screen accusing itself.
 
-    ponytail: the lock is per-process, so it holds for one engine and not for
-    two. Take an advisory file lock (or move to SQLite) before running a second
-    worker — the guarantee this class advertises does not survive `--workers 2`.
+    The lock is a `_ChainLock`: it holds across worker processes as well as
+    threads, which the chain needs as soon as there is a second worker. Both
+    halves of that were reproduced before they were fixed — see the class.
     """
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
@@ -73,17 +126,26 @@ class Ledger:
         #
         # Not a `dataclass` field: a lock is per-instance machinery, and every
         # caller shares one `Ledger` per process, which is what makes it work.
-        self.lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = _ChainLock(self.path.with_name(self.path.name + ".lock"))
 
     def entries(self) -> Iterator[Entry]:
-        if not self.path.exists():
-            return
-        with self.path.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    yield Entry(**json.loads(line))
+        # A snapshot taken under the lock, not a file read live. Another worker
+        # can be halfway through writing a line, and a reader that meets half a
+        # line raises — `verify()` on the home screen included. The lock is
+        # released before anything is yielded, so a caller that stops early
+        # cannot keep it.
+        #
+        # ponytail: exclusive, so reads queue behind writes and each other. A
+        # shared lock for readers is the upgrade if the ledger is ever read hot.
+        with self.lock:
+            if not self.path.exists():
+                return
+            text = self.path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                yield Entry(**json.loads(line))
 
     def head(self) -> Entry | None:
         last = None

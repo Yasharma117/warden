@@ -488,6 +488,58 @@ class TestConcurrencyCannotUndoTheGuarantees:
         assert all("duplicate.suppressed" in d.reason_code for d in out if d not in allowed)
         ledger.verify()
 
+    def test_the_chain_survives_appends_from_separate_processes(self, tmp_path):
+        """**This broke, and the test above could not see it.** That lock was a
+        `threading.RLock`, which two processes do not share — so under
+        `uvicorn --workers 2` each worker serialised only its own threads, and
+        the chain was single-writer in name only. Reproduced before the fix:
+        eight spawned processes x 50 appends broke the chain in 3 runs of 3,
+        `entry 1: out-of-order seq 0`.
+
+        The thread test stays. It pins reentrancy inside one process; this pins
+        exclusion across them, and a lock can have either property without the
+        other.
+        """
+        import multiprocessing
+        import time
+
+        from bounded_mandate.ledger import Ledger
+        from tests import _ledger_workers as workers
+
+        path = str(tmp_path / "ledger.jsonl")
+        start_at = time.time() + 3.0
+        with multiprocessing.get_context("spawn").Pool(8) as pool:
+            pool.starmap(workers.append_many, [(path, who, 50, start_at) for who in range(8)])
+
+        assert Ledger(path).verify() == 400, "an append was lost or the chain reordered"
+
+    def test_one_cart_cannot_be_authorised_twice_by_separate_processes(self, tmp_path):
+        """**This broke, and it is the one that moves money.** The same hole as
+        the chain test above, one layer up: `decide` holds the ledger lock from
+        the duplicate check to the write that satisfies it, and a thread lock
+        does not exclude another process. Two workers can each read the key
+        absent and each authorise.
+
+        Reproduced before the fix, eight processes released together on one
+        basket: 4, 5, 5, 4 and 1 ALLOWs across five runs. Without a shared
+        start it never showed — each child spends most of a second importing,
+        they decide one after another, and a race test that cannot race
+        passes on a broken engine.
+        """
+        import multiprocessing
+        import time
+
+        from bounded_mandate.ledger import Ledger
+        from tests import _ledger_workers as workers
+
+        path = str(tmp_path / "ledger.jsonl")
+        start_at = time.time() + 3.0
+        with multiprocessing.get_context("spawn").Pool(8) as pool:
+            verdicts = pool.starmap(workers.decide_once, [(path, start_at)] * 8)
+
+        assert verdicts.count("ALLOW") == 1, f"{verdicts.count('ALLOW')} authorisations of one cart"
+        Ledger(path).verify()
+
 
 # --- attacks that need history ----------------------------------------------
 
