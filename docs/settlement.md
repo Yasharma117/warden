@@ -33,6 +33,11 @@ callback registers nothing.
 **Charging** has no HTTP route at all, and a test asserts that none exists. The
 engine debits an authorised token with nobody watching — that *is* the product.
 
+**Neither leg has completed on this account.** Both are built and covered by
+tests, but UPI and recurring are disabled, so no mandate has been registered and
+no token debited — see [What the account does not yet permit](#what-the-account-does-not-yet-permit).
+The money that has moved went through the one-time leg below.
+
 The key secret never leaves the server process. The page receives `key_id`,
 which is public by design, from the order response rather than from a
 build-time environment variable, so there is no frontend env prefix to leak.

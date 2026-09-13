@@ -12,9 +12,13 @@ Three legs, told apart by who is standing there. Only the two with a human in
 them are reachable over HTTP; the one that matters — a debit with nobody
 watching — has no route at all, and a test asserts that none exists.
 
+**On this account, only Leg 3 has run.** Legs 1 and 2 are built and tested, but
+UPI and recurring are disabled here, so no mandate has ever been registered and
+no token debited — see [what the account permits](settlement.md#what-the-account-does-not-yet-permit).
+
 ```mermaid
 flowchart LR
-    subgraph REG["Leg 1 · registration — the user is present, once"]
+    subgraph REG["Leg 1 · registration — the user is present, once · built, blocked on this account"]
         direction TB
         R1["POST /api/mandate/order<br>a ₹1 UPI Autopay authorisation carrying the token object"]
         R2["Razorpay Standard Checkout<br>the user approves the mandate in their own UPI app"]
@@ -22,7 +26,7 @@ flowchart LR
         R1 --> R2 --> R3
     end
 
-    subgraph CHG["Leg 2 · charging — nobody is present, every order"]
+    subgraph CHG["Leg 2 · charging — nobody is present, every order · built, never exercised"]
         direction TB
         C1["decide() returns ALLOW"]
         C2["debit the authorised token, server-side<br>no HTTP route exists for this"]
