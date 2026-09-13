@@ -1,6 +1,6 @@
 # What broke at 3am
 
-Eight real failures, each naming the commit that fixed it. A list of features tells you what somebody intended; a list of failures tells you what they actually ran.
+Nine real failures, each naming the commit that fixed it. A list of features tells you what somebody intended; a list of failures tells you what they actually ran.
 
 [← back to the README](../README.md)
 
@@ -124,9 +124,27 @@ your finger is down and shut the moment it lifts, so between turns nothing is
 recorded, uploaded or heard. The transcript filter stayed, because holding a
 button does not empty the room.
 
+### The fix for six ALLOWs was itself per-process
+
+**The lock that stopped six threads authorising one basket was a
+`threading.RLock`, and a second worker process cannot see one.** The code said
+so — a `ponytail:` comment warned the guarantee would not survive
+`--workers 2` — and a public deploy is exactly where a second worker gets
+added. So it was made to happen before anything was deployed: eight processes
+appending broke the chain in three runs of three, and eight processes released
+together on one basket authorised it **4, 5, 5, 4 and 1 times**. Through the
+route, every one of those is a Razorpay order for the same groceries. That result only appeared with a shared start — left
+alone, each spawned process spends most of a second importing, they decide one
+after another, and a race test that cannot race passes on a broken engine. The
+lock is now the thread lock plus an exclusive `flock`, and both cross-process
+tests failed on the old code before they passed on the new. The ledger survives
+two workers; the app still runs as one, because its visitor state lives in
+memory. (`2892bff`)
+
 ---
 
-All eight left a runnable check behind. As for how they were found: three came
+All nine left a runnable check behind. As for how they were found: three came
 from tests written to attack our own surfaces, three from using the app on
-camera, one from an outside review, and one from noticing that a test had passed
-for the wrong reason.
+camera, one from an outside review, one from noticing that a test had passed for
+the wrong reason, and one from taking a limit the code already admitted to and
+making it happen before a deploy could.
