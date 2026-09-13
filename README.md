@@ -23,7 +23,7 @@ The engine behind it is the part that rules.
 | **The engine** | Layer 0 provenance → deterministic hard policy → one-directional LLM safety. Four verdicts, idempotency per window, a hash-chained ledger |
 | **The rail** | Razorpay Standard Checkout for a one-time buy, run against the live test API with real payment ids in [docs/settlement.md](docs/settlement.md). UPI Autopay for the standing mandate is built and tested, but this account cannot register one — see [Status](#status) |
 | **The app** | Native SwiftUI, iOS 26. Typing and talking land in the same thread; every verdict is a card you can read |
-| **Tests** | 454 passing Python (15 skipped, live-provider only) and 64 Swift, no network. [314 generated attacks, 0 authorised](#under-attack). 7 UI tests drive the built app against a live engine |
+| **Tests** | 544 passing Python (15 skipped, live-provider only) and 64 Swift, no network. [314 generated attacks, 0 authorised](#under-attack). 7 UI tests drive the built app against a live engine |
 
 <p align="center">
   <img src="docs/img/home.png" width="260" alt="Home: the standing rule, two priced lists, and the next order on track">
@@ -288,7 +288,7 @@ two adversarial scenes — cross-shop comparison, prompt injection — need
 `BM_COMMERCE=mock`, because [a real merchant's catalogue holds neither](docs/architecture.md#which-shop-and-whether-it-is-answering).
 
 ```bash
-uv run pytest -q                       # 449 pass, 15 skipped without a key
+uv run pytest -q                       # 544 pass, 15 skipped without a key
 cd ios && xcodebuild test -scheme BoundedMandate \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
@@ -309,6 +309,33 @@ uv run pytest tests/test_live.py -v
 
 With no key set the compiler still works — it prints the same card marked
 `[compiled by fallback]`.
+
+### The public demo
+
+`BM_PUBLIC=1` turns the engine into something a stranger can use from a URL
+without dirtying it for the next one. Every visitor gets their own rule, chain,
+lists and grants, forgotten after an hour idle, with a visible reset. Eleven
+scenarios — each verdict, the lying agent walking its claim down, probing,
+catalog injection, a basket swapped under an approval, a stranger's address, the
+wrong shop, replay — run in one click, with no model, each in a fresh visit so a
+link to one lands the same way for everyone. The chain can be verified, and
+tampered with to watch verification fail.
+
+Free text gets ten live-model turns per address per day — not per visit, so
+resetting does not refill them. After that, when the global
+ceiling trips, when the provider rate-limits, or with no key at all, an **offline
+agent** answers instead and says so on the page. It matches product names in the
+sentence and proposes that basket honestly through the same `decide()`. It cannot
+handle paraphrase, never sets up a repeating order, and cannot be fooled by the
+catalog injection — so the injection only shows its teeth with the live agent,
+while the scenario runs the engine's side of it either way.
+
+Public mode refuses to start without model ceilings, runs only against the mock
+merchant, never creates a Razorpay order — the page says so beside every
+ALLOW, and links the payment that was real — and returns `404` for every route that
+would move real money or spend a paid voice API. What it takes to deploy it —
+and why it has to be one container with one volume — is in
+[docs/deploy.md](docs/deploy.md).
 
 ## Honest seams
 
@@ -336,7 +363,9 @@ Stated here because they will be stated in the demo video too:
 Marked in-source with `ponytail:` comments naming the ceiling and the upgrade
 path. Currently: the frequency check does a full ledger scan per decision, and
 `decide` holds the ledger lock across the semantic model call, so decisions
-serialise behind it. Both are fine at demo volume and both have an obvious fix
+serialise behind it. The public demo's visitor registry and model budget are in
+memory, so it runs as one worker; the ledger would survive more, the app does
+not need them. Both are fine at demo volume and both have an obvious fix
 when they aren't.
 
 The ledger used to be listed here too, described as "single-process with no
@@ -399,6 +428,7 @@ before, unchanged.
 | money moving, live payment ids, what the account blocks | [Settlement](docs/settlement.md) |
 | the interface, voice, the home screen and its eight states | [The app](docs/app.md) |
 | whether to believe any of it | [What broke at 3am](docs/failures.md) |
+| the public demo, and why it is one container | [Deploying](docs/deploy.md) |
 | how the attack table is generated | [bounded_mandate/attacks.py](bounded_mandate/attacks.py) |
 
 ## Licence

@@ -1,0 +1,29 @@
+# Secrets never enter the image. Keys are platform environment variables.
+.env
+.env.*
+
+# Local state: the operator's ledgers, grants, lists and recordings.
+*.jsonl
+*.jsonl.lock
+grants.json
+lists.json
+delivery.json
+sessions/
+demo-state/
+.demo-archive/
+.engine.*
+offline.flag
+
+# Not part of the running engine.
+.git
+.venv
+ios/
+tests/
+docs/
+scripts/
+*.png
+.claude/
+.agents/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
