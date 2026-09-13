@@ -21,6 +21,7 @@ import secrets
 import shutil
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,9 +44,6 @@ class Session:
     delivery_id: str
     grants: dict[str, Any] = field(default_factory=dict)
     customer: str | None = None
-    #: Free-text agent turns this visitor has spent. The ceiling is enforced
-    #: where the agent runs; the count lives with the visitor it belongs to.
-    agent_turns: int = 0
     created: float = 0.0
     touched: float = 0.0
     #: A visitor's state is never written to the operator's files. `None` is
@@ -118,3 +116,44 @@ class Sessions:
         session = self._live.pop(session_id, None)
         if session is not None:
             shutil.rmtree(session.root, ignore_errors=True)
+
+
+class TurnAllowance:
+    """Live-model turns per client address per day — deliberately not per visit.
+
+    Counted per visit, a reset or a cleared cookie handed back a fresh ten, and
+    the only thing between one bored visitor and the day's whole model budget
+    was the global ceiling. That ceiling protects the provider bill, not the
+    demo: spend it, and every visitor gets the offline agent until tomorrow.
+
+    Shared networks share an allowance. An office behind one address gets ten
+    turns between everyone in it, and nobody gets to farm the day. That is the
+    trade, made on purpose.
+
+    ponytail: in memory, one worker, pruned on write. Many distinct addresses
+    in a day grow the dict until their entries age out.
+    """
+
+    def __init__(
+        self, per_day: int, *, window: float = 86_400.0, clock: Callable[[], float] = time.time
+    ) -> None:
+        self.per_day, self._window, self._clock = per_day, window, clock
+        self._spent: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def used(self, address: str) -> int:
+        with self._lock:
+            return len(self._prune(address, self._clock()))
+
+    def spend(self, address: str) -> None:
+        with self._lock:
+            now = self._clock()
+            self._prune(address, now).append(now)
+            for stale in [a for a, turns in self._spent.items() if not turns]:
+                del self._spent[stale]
+
+    def _prune(self, address: str, now: float) -> deque[float]:
+        turns = self._spent.setdefault(address, deque())
+        while turns and now - turns[0] >= self._window:
+            turns.popleft()
+        return turns

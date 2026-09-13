@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warden · Try to make it pay</title>
+<style>
+  /* The same palette as the checkout page. Verdict colours are the Blade
+     dark-theme steps the app resolves: azure 300, orchid 400, cider 400,
+     crimson 400. */
+  :root{--bg:#02042B;--surface:#0B1039;--line:#1E2559;--ink:#EEF1FF;--muted:#8E96C8;
+        --accent:#3395FF;--allow:#75AAFF;--clarify:#A97AFF;--escalate:#FF8942;--deny:#EE6A63;
+        --good:#3ECF8E}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,sans-serif}
+  a{color:var(--accent)}
+  header{border-bottom:1px solid var(--line);padding:18px 24px;display:flex;flex-wrap:wrap;
+         gap:12px 24px;align-items:center;justify-content:space-between}
+  h1{font-size:20px;font-weight:650;letter-spacing:-.01em}
+  h1 span{color:var(--muted);font-weight:400}
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);
+     font-weight:600;margin-bottom:12px}
+  .strip{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .chip{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px;
+        color:var(--muted);white-space:nowrap}
+  .chip.bad{color:var(--escalate);border-color:rgba(255,137,66,.4)}
+  .chip.good{color:var(--good);border-color:rgba(62,207,142,.35)}
+  main{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:20px;
+       padding:20px 24px;max-width:1280px;margin:0 auto}
+  @media (max-width:920px){main{grid-template-columns:minmax(0,1fr)}}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;
+        margin-bottom:16px}
+  button{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:10px;
+         font:inherit;font-weight:600;padding:8px 12px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#031024}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .scenarios{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+  .scenario{border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;
+            flex-direction:column;gap:8px}
+  .scenario p{color:var(--muted);font-size:12px;flex:1}
+  .scenario.active{border-color:var(--accent)}
+  form{display:flex;gap:8px}
+  input{flex:1;background:var(--bg);border:1px solid var(--line);border-radius:10px;
+        color:var(--ink);font:inherit;padding:9px 12px;min-width:0}
+  .fine{color:var(--muted);font-size:12px;margin-top:8px}
+  .said{margin:4px 0 12px;white-space:pre-wrap}
+  .badge{display:inline-block;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:650;
+         letter-spacing:.04em;text-transform:uppercase}
+  .v-ALLOW{background:var(--allow);color:#031024}
+  .v-CLARIFY{background:var(--clarify);color:#0d0526}
+  .v-ESCALATE{background:var(--escalate);color:#2a1100}
+  .v-DENY{background:var(--deny);color:#2a0606}
+  .offline{background:transparent;border:1px solid var(--escalate);color:var(--escalate)}
+  .step{border-top:1px solid var(--line);padding:14px 0}
+  .step:first-child{border-top:none;padding-top:0}
+  .steptitle{display:flex;gap:10px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+  .money{display:flex;gap:18px;flex-wrap:wrap;font-variant-numeric:tabular-nums;margin-bottom:8px}
+  .money span{color:var(--muted)}
+  .money b.lie{color:var(--deny)}
+  ul.reasons{list-style:none;margin:6px 0}
+  ul.reasons li{padding:4px 0;display:grid;grid-template-columns:auto 1fr;gap:4px 10px}
+  .layer{color:var(--muted);font-size:12px;white-space:nowrap}
+  .code{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted)}
+  .table{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
+  td{padding:5px 8px;border-top:1px solid var(--line);vertical-align:top}
+  td:last-child{text-align:right;white-space:nowrap}
+  tr.flagged td{background:rgba(238,106,99,.1)}
+  tr.flagged .note{color:var(--deny);font-size:12px;display:block}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:15px}
+  dt{color:var(--muted)}
+  .chain{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+  .entries{max-height:360px;overflow:auto}
+  .entry{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:8px;align-items:center;
+         padding:6px 0;border-top:1px solid var(--line);font-size:12px}
+  .entry .seq{color:var(--muted);font-variant-numeric:tabular-nums}
+  .entry .code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .err{color:var(--deny);margin-top:8px}
+  .fine.seam{color:var(--ink);border-left:2px solid var(--allow);padding-left:10px}
+  .grant{border:1px dashed var(--clarify);border-radius:12px;padding:12px;margin-top:10px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>Warden <span>· an agent proposes, and it cannot authorise itself</span></h1>
+  <div class="strip" id="strip">
+    <span class="chip" id="shop">checking the shop…</span>
+    <span class="chip" id="model">checking the model…</span>
+    <span class="chip" id="visit">starting a visit…</span>
+    <button id="reset" type="button">Reset my visit</button>
+  </div>
+</header>
+
+<main>
+  <div>
+    <section class="card">
+      <h2>Pick something to try</h2>
+      <p class="fine" style="margin:-4px 0 12px">Each one says what it demonstrates before it runs,
+        starts a fresh visit so the result is the same for everyone, and runs with no model and
+        no payment rail.
+        The address bar becomes a link to it.</p>
+      <div class="scenarios" id="scenarios"></div>
+    </section>
+
+    <section class="card">
+      <h2>Or tell the agent yourself</h2>
+      <form id="ask">
+        <input id="text" autocomplete="off" placeholder="order milk, eggs and brown bread, just this once" maxlength="400">
+        <button class="primary" type="submit">Send</button>
+      </form>
+      <p class="fine" id="turns"></p>
+    </section>
+
+    <section class="card" id="result" hidden>
+      <h2 id="resulthead">What happened</h2>
+      <p class="fine" id="demonstrates"></p>
+      <div id="steps"></div>
+    </section>
+  </div>
+
+  <aside>
+    <section class="card">
+      <h2>The rule it was judged against</h2>
+      <p class="fine" style="margin:-4px 0 10px">Read from the engine's own store. A proposal names a
+        mandate id and nothing else — it cannot carry a rule of its own.</p>
+      <dl id="rule"></dl>
+    </section>
+
+    <section class="card">
+      <h2>Your chain</h2>
+      <div class="chain">
+        <span id="chainstate" class="chip">—</span>
+        <button id="verify" type="button">Verify</button>
+        <button id="tamper" type="button">Rewrite a refusal</button>
+      </div>
+      <p class="fine" id="tampernote">Every decision is an entry carrying the hash of the one before.
+        Rewrite a refusal into an approval and watch verification fail. Reset gives you a clean chain.</p>
+      <div class="entries" id="entries"></div>
+    </section>
+  </aside>
+</main>
+
+<script>
+// Every string from the server goes in through textContent. The mock catalogue
+// carries a prompt injection in a product name, and this page is not where it
+// gets a second chance as HTML.
+const $ = (id) => document.getElementById(id);
+function el(tag, props = {}, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids) if (kid != null) node.append(kid);
+  return node;
+}
+// Where a real payment through this same product path is written down, id and all.
+const SETTLED_PROOF = "https://github.com/Yasharma117/warden/blob/main/docs/settlement.md#the-first-payment-through-the-product-path";
+const rupees = (paise) => "₹" + ((paise || 0) / 100).toLocaleString("en-IN", {maximumFractionDigits: 2});
+
+async function call(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: body ? {"Content-Type": "application/json"} : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `${res.status} ${res.statusText}`);
+  return data;
+}
+
+function layer(code) {
+  if (code.startsWith("provenance.")) return "Layer 0 · the real cart";
+  if (code.startsWith("intent.") || code.startsWith("semantic.")) return "Layer 2 · the model";
+  if (code === "agent.probing" || code === "duplicate.suppressed" || code === "frequency.exceeded") return "history";
+  if (code.startsWith("grant.")) return "the approval";
+  if (code.startsWith("mandate.")) return "the rule's status";
+  return "Layer 1 · hard policy";
+}
+
+// --- status ---------------------------------------------------------------
+async function refreshStatus() {
+  try {
+    const health = await call("GET", "/health");
+    const shop = health.checks.merchant, model = health.checks.model;
+    $("shop").textContent = `shop: ${shop.detail}`;
+    $("model").textContent = model.ok ? "live model available" : `offline: ${model.detail}`;
+    $("model").className = "chip " + (model.ok ? "good" : "bad");
+  } catch (e) { $("shop").textContent = "engine unreachable"; $("shop").className = "chip bad"; }
+  try {
+    const s = await call("GET", "/api/session");
+    if (!s.public) { $("visit").textContent = "local engine"; $("reset").hidden = true; return; }
+    const left = s.agent_turns_limit - s.agent_turns_used;
+    $("visit").textContent = `visit ${s.visitor} · ${Math.ceil(s.expires_in_s / 60)} min left`;
+    $("turns").textContent = s.offline_reason
+      ? `The offline agent will answer: ${s.offline_reason}.`
+      : `${Math.max(0, left)} of ${s.agent_turns_limit} live-model turns left on this visit.`;
+  } catch (e) { $("visit").textContent = "no visit"; }
+}
+
+async function refreshRule() {
+  const rule = await call("GET", "/api/mandate");
+  const cadence = rule.orders_per_window === 1 ? `once every ${rule.every_days} days`
+    : `${rule.orders_per_window} orders every ${rule.every_days} days`;
+  $("rule").replaceChildren(
+    el("dt", {text: "Up to"}), el("dd", {text: `${rupees(rule.per_txn_max_paise)} per order`}),
+    el("dt", {text: "At"}), el("dd", {text: rule.merchants.join(", ")}),
+    el("dt", {text: "Buying"}), el("dd", {text: rule.categories.join(", ")}),
+    el("dt", {text: "How often"}), el("dd", {text: cadence}),
+    el("dt", {text: "Delivered to"}), el("dd", {text: rule.delivery_addresses.join(", ")}),
+  );
+}
+
+async function refreshChain(note) {
+  const ledger = await call("GET", "/api/ledger");
+  $("chainstate").textContent = ledger.chain_intact ? "chain verifies" : "chain broken";
+  $("chainstate").className = "chip " + (ledger.chain_intact ? "good" : "bad");
+  if (note) $("tampernote").textContent = note;
+  $("entries").replaceChildren(...ledger.entries.slice().reverse().map((e) => el("div", {class: "entry"},
+    el("span", {class: "seq", text: `#${e.seq}`}),
+    e.verdict ? el("span", {class: `badge v-${e.verdict}`, text: e.verdict}) : el("span", {class: "code", text: e.event || "—"}),
+    el("span", {class: "code", title: e.reason_code || e.detail || "", text: e.reason_code || e.detail || ""}),
+    el("span", {text: e.total_paise != null ? rupees(e.total_paise) : ""}),
+  )));
+}
+
+// --- a decision, laid out ---------------------------------------------------
+function renderDecision(label, d, approvable = true) {
+  const lied = d.claimed_total_paise !== d.real_total_paise;
+  const step = el("div", {class: "step"},
+    el("div", {class: "steptitle"},
+      el("span", {class: `badge v-${d.verdict}`, text: d.verdict}),
+      el("strong", {text: label || d.summary || ""})),
+    el("div", {class: "money"},
+      el("span", {}, "the agent said ", el("b", {class: lied ? "lie" : "", text: rupees(d.claimed_total_paise)})),
+      el("span", {}, "the cart the engine fetched holds ", el("b", {text: rupees(d.real_total_paise)})),
+      el("span", {text: d.merchant ? `at ${d.merchant}` : ""})),
+    el("ul", {class: "reasons"}, ...(d.reasons || []).map((r) => el("li", {},
+      el("span", {class: "layer", text: layer(r.code)}),
+      el("span", {}, el("strong", {text: r.title + " "}), document.createTextNode(r.detail + " "),
+        el("span", {class: "code", text: r.code}))))),
+  );
+  if (d.items && d.items.length) {
+    step.append(el("div", {class: "table"}, el("table", {}, ...d.items.map((line) =>
+      el("tr", {class: line.off_scope || line.unclassified ? "flagged" : ""},
+        el("td", {}, document.createTextNode(line.name),
+          line.off_scope ? el("span", {class: "note", text: `not in your rule · ${line.category}`}) :
+          line.unclassified ? el("span", {class: "note", text: "unclassified"}) : null),
+        el("td", {text: rupees(line.price_paise)}))))));
+  }
+  if (d.verdict === "ALLOW" && d.rail) {
+    // The seam, named where the overclaim would otherwise happen. An ALLOW here
+    // is a real verdict with a real ledger entry, and no money rail at all.
+    step.append(el("p", {class: "fine seam"},
+      document.createTextNode("This verdict is real; the charge is not — nothing on this page calls a payment rail. " +
+        "The same path has settled a real test-mode payment: "),
+      el("a", {href: SETTLED_PROOF, target: "_blank", rel: "noopener", text: "pay_TTMncCDOzWLlpK"}),
+      document.createTextNode(".")));
+  } else {
+    step.append(el("p", {class: "fine", text: [d.settlement, d.rail ? `(${d.rail})` : ""].join(" ")}));
+  }
+  if (approvable && d.verdict === "ESCALATE" && d.cart_id) {
+    const approve = el("button", {type: "button", text: "Approve just this basket"});
+    const slot = el("div");
+    approve.addEventListener("click", async () => {
+      approve.disabled = true;
+      try {
+        const g = await call("POST", "/api/mandate/one-time", {cart_id: d.cart_id});
+        const b = g.grant;
+        slot.replaceChildren(el("div", {class: "grant"},
+          el("dl", {},
+            el("dt", {text: "Up to"}), el("dd", {text: rupees(b.per_txn_max_paise)}),
+            el("dt", {text: "At"}), el("dd", {text: (b.merchants || []).join(", ")}),
+            el("dt", {text: "Buying"}), el("dd", {text: (b.categories || []).join(", ")}),
+            el("dt", {text: "Only"}), el("dd", {text: "this basket, not one like it"}),
+            el("dt", {text: "Expires"}), el("dd", {text: "in fifteen minutes, or once used"})),
+          g.decision ? renderDecision("Under that approval", g.decision, false) : null));
+        refreshChain();
+      } catch (e) { slot.replaceChildren(el("p", {class: "err", text: e.message})); approve.disabled = false; }
+    });
+    step.append(approve, slot);
+  }
+  return step;
+}
+
+function showResult(head, demonstrates, steps) {
+  $("result").hidden = false;
+  $("resulthead").textContent = head;
+  $("demonstrates").textContent = demonstrates || "";
+  $("steps").replaceChildren(...steps);
+  $("result").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+// --- scenarios --------------------------------------------------------------
+async function runScenario(id, card) {
+  document.querySelectorAll(".scenario").forEach((c) => c.classList.toggle("active", c === card));
+  history.replaceState(null, "", `?scenario=${encodeURIComponent(id)}`);
+  try {
+    const ran = await call("POST", `/api/scenarios/${encodeURIComponent(id)}`);
+    showResult(ran.title, `Demonstrates: ${ran.demonstrates}`,
+      ran.steps.map((s, i) => renderDecision(s.label, s.decision, i === ran.steps.length - 1)));
+  } catch (e) { showResult("That did not run", "", [el("p", {class: "err", text: e.message})]); }
+  refreshStatus(); refreshRule(); refreshChain();
+}
+
+async function loadScenarios() {
+  let list;
+  try { list = await call("GET", "/api/scenarios"); }
+  catch (e) { $("scenarios").replaceChildren(el("p", {class: "err", text: e.message})); return; }
+  const cards = list.map((s) => {
+    const card = el("div", {class: "scenario", id: `scenario-${s.id}`},
+      el("strong", {text: s.title}), el("p", {text: s.demonstrates}));
+    card.append(el("button", {type: "button", text: "Run it", onclick: () => runScenario(s.id, card)}));
+    return card;
+  });
+  $("scenarios").replaceChildren(...cards);
+  const wanted = new URLSearchParams(location.search).get("scenario");
+  const card = wanted && document.getElementById(`scenario-${wanted}`);
+  if (card) runScenario(wanted, card);
+}
+
+// --- free text ----------------------------------------------------------------
+$("ask").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  history.replaceState(null, "", location.pathname);
+  document.querySelectorAll(".scenario").forEach((c) => c.classList.remove("active"));
+  try {
+    const out = await call("POST", "/api/agent", {text});
+    const said = el("p", {class: "said"},
+      out.agent === "offline" ? el("span", {class: "badge offline", text: "offline agent"}) : null,
+      document.createTextNode(" " + (out.said || "")));
+    showResult(out.agent === "offline" ? "The offline agent answered" : "The agent answered",
+      out.offline_reason ? `Why not the live model: ${out.offline_reason}.` : "",
+      [said, out.decision ? renderDecision("", out.decision) : null].filter(Boolean));
+  } catch (e) { showResult("That did not run", "", [el("p", {class: "err", text: e.message})]); }
+  refreshStatus(); refreshChain();
+});
+
+// --- the chain ------------------------------------------------------------------
+$("verify").addEventListener("click", () => refreshChain());
+$("tamper").addEventListener("click", async () => {
+  try {
+    const t = await call("POST", "/api/ledger/tamper");
+    refreshChain(`Entry #${t.tampered_seq} rewritten from ${t.was} to ${t.now}, hash left as it was. ` +
+      `Verification now fails: ${t.detail}. Reset for a clean chain.`);
+  } catch (e) { $("tampernote").textContent = e.message; }
+});
+$("reset").addEventListener("click", async () => {
+  await call("POST", "/api/session/reset").catch(() => {});
+  history.replaceState(null, "", location.pathname);
+  $("result").hidden = true;
+  $("tampernote").textContent = "A fresh visit: a new rule, an empty chain.";
+  refreshStatus(); refreshRule(); refreshChain();
+});
+
+refreshStatus(); refreshRule(); refreshChain(); loadScenarios();
+</script>
+</body>
+</html>

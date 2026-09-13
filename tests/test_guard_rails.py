@@ -15,7 +15,7 @@ from bounded_mandate import Ledger, llm, web
 from bounded_mandate.agent import AgentRun
 from bounded_mandate.llm import ModelBudget, ModelUnavailable
 from bounded_mandate.offline_agent import LABEL
-from bounded_mandate.sessions import Sessions
+from bounded_mandate.sessions import Sessions, TurnAllowance
 from tests.conftest import FakeGateway
 
 EGGS = {"text": "order eggs and brown bread"}
@@ -48,8 +48,11 @@ def demo(monkeypatch, tmp_path):
     budget = ModelBudget(per_minute=1000, per_day=10_000, kill_switch=tmp_path / "offline.flag")
     monkeypatch.setattr(web, "RazorpayGateway", lambda *a, **k: gateway)
     monkeypatch.setattr(web, "PUBLIC", True)
+    # A key, so the live path is reachable at all; the stub never uses it.
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
     monkeypatch.setattr(web, "LEDGER", Ledger(tmp_path / "operator.jsonl"))
     monkeypatch.setattr(web, "BuyerAgent", LiveAgent)
+    monkeypatch.setattr(web, "TURNS", TurnAllowance(10))
     monkeypatch.setattr(llm, "BUDGET", budget)
     monkeypatch.setattr(
         web,
@@ -69,18 +72,65 @@ def test_ten_live_turns_then_the_offline_agent(demo):
     eleventh = alice.post("/api/agent", json=EGGS).json()
 
     assert eleventh["agent"] == "offline"
-    assert "10 live turns are used" in eleventh["offline_reason"]
+    assert "today's 10 live turns" in eleventh["offline_reason"]
     assert LABEL in eleventh["said"]
     assert eleventh["decision"]["verdict"] == "ALLOW"
     assert len(demo.live.calls) == 10
 
 
-def test_turns_belong_to_the_visitor_who_spent_them(demo):
+def from_address(address: str) -> dict:
+    """What Railway's edge appends: the connecting address, rightmost."""
+    return {"X-Forwarded-For": address}
+
+
+def test_turns_belong_to_the_address_that_spent_them(demo):
     alice, bob = demo.visitor(), demo.visitor()
+    for _ in range(10):
+        alice.post("/api/agent", json=EGGS, headers=from_address("203.0.113.7"))
+
+    assert (
+        bob.post("/api/agent", json=EGGS, headers=from_address("198.51.100.9")).json()["agent"]
+        == "live"
+    )
+
+
+def test_a_reset_does_not_hand_back_the_turns(demo):
+    alice = demo.visitor()
     for _ in range(10):
         alice.post("/api/agent", json=EGGS)
 
-    assert bob.post("/api/agent", json=EGGS).json()["agent"] == "live"
+    alice.post("/api/session/reset")
+
+    assert alice.post("/api/agent", json=EGGS).json()["agent"] == "offline"
+
+
+def test_a_cleared_cookie_does_not_hand_back_the_turns(demo):
+    for _ in range(10):
+        demo.visitor().post("/api/agent", json=EGGS)
+
+    fresh_browser = demo.visitor()
+    assert fresh_browser.post("/api/agent", json=EGGS).json()["agent"] == "offline"
+
+
+def test_a_client_cannot_choose_its_own_address(demo):
+    """Anything left of the proxy's own entry was written by the client."""
+    alice = demo.visitor()
+    for n in range(10):
+        alice.post("/api/agent", json=EGGS, headers=from_address(f"10.0.0.{n}, 203.0.113.7"))
+
+    forged = alice.post("/api/agent", json=EGGS, headers=from_address("1.2.3.4, 203.0.113.7"))
+    assert forged.json()["agent"] == "offline"
+
+
+def test_the_allowance_refills_after_a_day():
+    clock = Clock()
+    turns = TurnAllowance(2, clock=clock)
+    turns.spend("203.0.113.7")
+    turns.spend("203.0.113.7")
+    assert turns.used("203.0.113.7") == 2
+
+    clock.now += 86_400
+    assert turns.used("203.0.113.7") == 0
 
 
 def test_a_ceiling_tripping_mid_turn_degrades_instead_of_erroring(demo):
@@ -149,3 +199,26 @@ def test_the_public_demo_refuses_to_start_without_ceilings(monkeypatch, tmp_path
     )
     with pytest.raises(RuntimeError, match="BM_MODEL_CALLS_PER_MINUTE"):
         web.check_public_config()
+
+
+def test_any_live_model_failure_is_a_labelled_downgrade_on_the_public_demo(demo):
+    """A missing key or a provider error is still a 502 on the local engine
+    (`test_web`). On the public page it is the offline agent, with a reason."""
+    demo.live.fail = RuntimeError("Error code: 401 - Unauthorized")
+
+    response = demo.visitor().post("/api/agent", json=EGGS)
+
+    assert response.status_code == 200
+    assert response.json()["agent"] == "offline"
+    assert "could not be reached" in response.json()["offline_reason"]
+    assert response.json()["decision"]["verdict"] == "ALLOW"
+
+
+def test_a_demo_with_no_key_says_so_and_never_builds_a_client(demo, monkeypatch):
+    monkeypatch.delenv("NVIDIA_API_KEY")
+
+    answer = demo.visitor().post("/api/agent", json=EGGS).json()
+
+    assert answer["agent"] == "offline"
+    assert "no live model key" in answer["offline_reason"]
+    assert demo.live.calls == []

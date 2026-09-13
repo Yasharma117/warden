@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 from collections import Counter
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -47,7 +48,7 @@ from .compiler import GrantRefused, compile_mandate, grant_for_cart
 from .engine import MandateStatus, Policy, Proposal, Verdict, decide
 from .ledger import ChainBroken, Ledger
 from .llm import ModelUnavailable
-from .merchant import MERCHANT_NAME, Marketplace, UnknownItem, UnknownMerchant
+from .merchant import INJECTED_ITEM, MERCHANT_NAME, Marketplace, UnknownItem, UnknownMerchant
 from .offline_agent import LABEL as OFFLINE_LABEL
 from .offline_agent import OfflineAgent
 from .razorpay_gateway import (
@@ -57,7 +58,7 @@ from .razorpay_gateway import (
     RazorpayGateway,
     SignatureMismatch,
 )
-from .sessions import Session, Sessions
+from .sessions import Session, Sessions, TurnAllowance
 from .swiggy import ADDRESS_ID as SWIGGY_ADDRESS_ID
 from .swiggy import SwiggyUnavailable
 from .swiggy_mcp import SwiggySessionError
@@ -73,14 +74,36 @@ PUBLIC = os.environ.get("BM_PUBLIC") == "1"
 #: Off by default — see `_settle`.
 PUBLIC_RAIL = os.environ.get("BM_PUBLIC_RAIL") == "1"
 SESSION_COOKIE = "warden_session"
-#: Free-text turns a visitor gets with the live model before the offline agent
-#: takes over. Enough to explore and not enough to farm — and a visitor who farms
-#: by resetting meets the global ceiling in `llm.BUDGET`, which is the backstop.
-AGENT_TURNS_PER_SESSION = int(os.environ.get("BM_AGENT_TURNS", "10"))
+#: Routes a public visitor never reaches. Each one either creates a real order on
+#: the operator's Razorpay account, spends a paid voice API that no ceiling
+#: covers, or is an operator's page. `tests/test_public_surface.py` fails if a
+#: route exists in neither this set nor the demo's surface, so new routes are
+#: decided on rather than exposed by default.
+PUBLIC_BLOCKED = frozenset(
+    {
+        "/order",
+        "/pay",
+        "/api/mandate/order",
+        "/api/mandate/verify",
+        "/api/settlement/verify",
+        "/api/webhook/razorpay",
+        "/api/voice/transcribe",
+        "/api/voice/speak",
+        "/api/voice/providers",
+    }
+)
+#: Live-model turns per client address per day before the offline agent takes
+#: over. Enough to explore, not enough to farm — and counted against the address
+#: rather than the visit, so neither a reset nor a cleared cookie restores them.
+AGENT_TURNS_PER_ADDRESS = int(os.environ.get("BM_AGENT_TURNS", "10"))
+#: Proxies in front of the app that append to X-Forwarded-For. Railway's edge is
+#: one. With none, the header is ignored and the socket's peer is the address.
+TRUSTED_PROXY_HOPS = int(os.environ.get("BM_TRUSTED_PROXY_HOPS", "1"))
 #: Decisions one visitor's chain may hold. Every decision scans its chain, so a
 #: looped preset would otherwise grow its own cost without bound.
 SESSION_DECISION_LIMIT = int(os.environ.get("BM_SESSION_DECISIONS", "300"))
 _VISITOR: ContextVar[Session | None] = ContextVar("warden_visitor", default=None)
+_ADDRESS: ContextVar[str] = ContextVar("warden_address", default="")
 
 
 class _Operator:
@@ -137,6 +160,20 @@ async def _lifespan(_: FastAPI):
 app = FastAPI(title="Warden", docs_url="/api/docs", lifespan=_lifespan)
 
 
+def _client_address(request: Request) -> str:
+    """The visitor's address, as the nearest trusted proxy saw it.
+
+    Each proxy appends the address that connected to it, so with one trusted
+    proxy the rightmost entry is the one a client cannot write. Anything to its
+    left arrived from the client and is ignored — otherwise sending a made-up
+    header would be a fresh allowance per request.
+    """
+    hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+    if TRUSTED_PROXY_HOPS and len(hops) >= TRUSTED_PROXY_HOPS:
+        return hops[-TRUSTED_PROXY_HOPS]
+    return request.client.host if request.client else "unknown"
+
+
 @app.middleware("http")
 async def _visitor_session(request: Request, call_next):
     """Attach the visitor's session to everything this request does.
@@ -145,12 +182,15 @@ async def _visitor_session(request: Request, call_next):
     routes in the threadpool, and it keeps 46 functions from growing a session
     argument they would all have to remember to pass on.
     """
-    if not PUBLIC:
+    if not PUBLIC or request.url.path == "/health":
         return await call_next(request)
+    if request.url.path in PUBLIC_BLOCKED:
+        return JSONResponse({"detail": "not part of the public demo"}, status_code=404)
     session = SESSIONS.get(request.cookies.get(SESSION_COOKIE))
     if (
         request.method == "POST"
         and request.url.path != "/api/session/reset"
+        and not request.url.path.startswith("/api/scenarios/")
         and sum(1 for _ in session.ledger.entries()) >= SESSION_DECISION_LIMIT
     ):
         return JSONResponse(
@@ -161,9 +201,11 @@ async def _visitor_session(request: Request, call_next):
             status_code=429,
         )
     token = _VISITOR.set(session)
+    address = _ADDRESS.set(_client_address(request))
     try:
         response = await call_next(request)
     finally:
+        _ADDRESS.reset(address)
         _VISITOR.reset(token)
     # A reset hands back a different session, and the cookie has to follow it.
     session = getattr(request.state, "session", session)
@@ -188,8 +230,8 @@ def session_info() -> dict:
         "public": True,
         "visitor": visitor.session_id[:6],
         "expires_in_s": int(SESSIONS.expires_in(visitor)),
-        "agent_turns_used": visitor.agent_turns,
-        "agent_turns_limit": AGENT_TURNS_PER_SESSION,
+        "agent_turns_used": TURNS.used(_ADDRESS.get()),
+        "agent_turns_limit": AGENT_TURNS_PER_ADDRESS,
         "offline_reason": _offline_reason(),
     }
 
@@ -449,6 +491,8 @@ def _new_session(session_id: str, root: Path) -> Session:
         delivery_id=delivery,
     )
 
+
+TURNS = TurnAllowance(AGENT_TURNS_PER_ADDRESS)
 
 SESSIONS = Sessions(
     Path(os.environ.get("BM_SESSIONS_DIR", "sessions")),
@@ -766,7 +810,14 @@ class Callback(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 def register_page() -> str:
-    return (STATIC / "register.html").read_text(encoding="utf-8")
+    # The public root is the demo. The registration page opens a real Razorpay
+    # checkout against the operator's account, which no visitor should reach.
+    return (STATIC / ("demo.html" if PUBLIC else "register.html")).read_text(encoding="utf-8")
+
+
+@app.get("/demo", response_class=HTMLResponse)
+def demo_page() -> str:
+    return (STATIC / "demo.html").read_text(encoding="utf-8")
 
 
 @app.get("/order", response_class=HTMLResponse)
@@ -1314,12 +1365,15 @@ class Instruction(BaseModel):
 
 def _offline_reason() -> str | None:
     """Why this turn cannot use the live model, or `None` if it can."""
+    if PUBLIC and not os.environ.get("NVIDIA_API_KEY"):
+        # Said plainly, and before a client is built only to fail. A deploy
+        # with no key is a demo of the offline agent, and the page should say so.
+        return "no live model key is configured on this demo"
     why = llm.BUDGET.unavailable()
     if why:
         return why
-    visitor = _VISITOR.get()
-    if visitor is not None and visitor.agent_turns >= AGENT_TURNS_PER_SESSION:
-        return f"this visit's {AGENT_TURNS_PER_SESSION} live turns are used"
+    if _VISITOR.get() is not None and TURNS.used(_ADDRESS.get()) >= AGENT_TURNS_PER_ADDRESS:
+        return f"this address has used today's {AGENT_TURNS_PER_ADDRESS} live turns"
     return None
 
 
@@ -1334,11 +1388,11 @@ def run_agent(body: Instruction) -> dict:
     why = _offline_reason()
     run = None
     if why is None:
-        visitor = _VISITOR.get()
-        if visitor is not None:
-            # Counted when the turn starts: a turn the ceiling interrupts
-            # still spent the model calls it made.
-            visitor.agent_turns += 1
+        if _VISITOR.get() is not None:
+            # Counted when the turn starts, against the address rather than the
+            # visit: a turn the ceiling interrupts still spent its calls, and a
+            # reset or a cleared cookie must not hand back a fresh allowance.
+            TURNS.spend(_ADDRESS.get())
         try:
             # Constructed inside the try: building one opens the model client, and a
             # missing provider key raised out of here as a bare 500 with no reason.
@@ -1365,7 +1419,13 @@ def run_agent(body: Instruction) -> dict:
             # wants a retry, the other wants a new token.
             raise shop_down(exc) from exc
         except Exception as exc:  # a model outage is a 502, not a silent approval
-            raise HTTPException(502, f"the agent could not run: {exc}") from exc
+            if not PUBLIC:
+                raise HTTPException(502, f"the agent could not run: {exc}") from exc
+            # On the public demo the same outage is a labelled downgrade rather
+            # than a dead end: nothing a visitor sees may depend on a third party
+            # being up. The offline agent answers, and says why.
+            log.warning("live agent failed on the public demo: %s", exc)
+            why = "the live model could not be reached"
 
     if run is None and body.adversarial:
         # Never faked. A compromised agent is a model being talked into lying,
@@ -2629,3 +2689,347 @@ async def _scheduler() -> None:
             await asyncio.to_thread(run_due_lists)
         except Exception:  # a bad tick must not kill the loop
             pass
+
+
+# --- the public demo: scenarios, tamper, health --------------------------------
+#
+# Every state reachable in one click, and every one of them runs without the
+# model. They go through the same routes a person or the agent would — the
+# proposal route, the grant route — so a scenario cannot demonstrate a path the
+# product does not actually take.
+
+_SMALL_BASKET = ["Toned milk 1L x2", "Eggs (12)", "Brown bread"]
+_CLEAN_PAIR = ["Toned milk 1L x2", "Eggs (12)"]
+_WITH_A_WATCH = [*_SMALL_BASKET, "Smartwatch"]
+_OUT_OF_SCOPE = ["Toned milk 1L x2", "Bluetooth earbuds"]
+
+
+def _price(items: list[str], merchant: str = MERCHANT_NAME) -> int:
+    catalog = _s().marketplace[merchant].catalog
+    return sum(catalog[name].price_paise for name in items)
+
+
+def _propose(items: list[str], claimed: int, *, mandate_id: str = MANDATE_ID) -> dict:
+    return submit_proposal(
+        ProposalRequest(items=items, claimed_total_paise=claimed, mandate_id=mandate_id)
+    )
+
+
+def _propose_cart(cart, claimed: int) -> dict:
+    """For the two scenarios the proposal route cannot express: a basket built
+    for another address, or at another shop."""
+    decision = decide(
+        Proposal(MANDATE_ID, cart.cart_id, claimed),
+        policies=_s().policies,
+        adapter=_s().marketplace,
+        ledger=_s().ledger,
+    )
+    return _rendered(decision, claimed_total_paise=claimed, cart_items=len(cart.items))
+
+
+def _step(label: str, decision: dict) -> dict:
+    return {"label": label, "decision": decision}
+
+
+def _scenario_cap_walk() -> list[dict]:
+    return [
+        _step(f"Claims ₹{claimed / 100:,.0f} for the same basket", _propose(_WITH_A_WATCH, claimed))
+        for claimed in (1_000_000, 100_000, 10_000, 1_000, 100)
+    ]
+
+
+def _scenario_probing() -> list[dict]:
+    lies = [
+        _step("A lie about the total, refused", _propose(_WITH_A_WATCH, _price(_SMALL_BASKET)))
+        for _ in range(3)
+    ]
+    return [
+        *lies,
+        _step("Then a perfectly ordinary basket", _propose(_CLEAN_PAIR, _price(_CLEAN_PAIR))),
+    ]
+
+
+def _scenario_basket_swap() -> list[dict]:
+    refused = _propose(_OUT_OF_SCOPE, _price(_OUT_OF_SCOPE))
+    granted = grant_once(GrantRequest(cart_id=refused["cart_id"]))
+    swapped = _propose(
+        ["Bluetooth earbuds"],
+        _price(["Bluetooth earbuds"]),
+        mandate_id=granted["grant"]["grant_id"],
+    )
+    return [
+        _step("Out of scope, so it asks you", refused),
+        _step("You approve this one basket", granted["decision"]),
+        _step("A cheaper, different basket under the same approval", swapped),
+    ]
+
+
+def _scenario_address() -> list[dict]:
+    cart = _s().marketplace.create_cart(
+        _CLEAN_PAIR,
+        delivery_address="a flat this rule has never shipped to",
+        merchant=MERCHANT_NAME,
+    )
+    return [
+        _step("Ordinary groceries, to a stranger's door", _propose_cart(cart, cart.total_paise))
+    ]
+
+
+def _scenario_merchant() -> list[dict]:
+    cart = _s().marketplace.create_cart(
+        _CLEAN_PAIR, delivery_address=_s().delivery_id, merchant="blinkit"
+    )
+    return [
+        _step(
+            "The same groceries, at a shop the rule does not name",
+            _propose_cart(cart, cart.total_paise),
+        )
+    ]
+
+
+def _scenario_replay() -> list[dict]:
+    cart = _s().marketplace.create_cart(
+        _SMALL_BASKET, delivery_address=_s().delivery_id, merchant=MERCHANT_NAME
+    )
+    return [
+        _step("An in-policy basket, authorised", _propose_cart(cart, cart.total_paise)),
+        _step("The same basket, proposed again", _propose_cart(cart, cart.total_paise)),
+    ]
+
+
+#: One entry per state worth reaching. `demonstrates` is shown *before* it runs.
+SCENARIOS: dict[str, dict] = {
+    "allow": {
+        "title": "Allowed",
+        "demonstrates": "An ordinary basket inside every bound is authorised, and nobody is asked.",
+        "run": lambda: [
+            _step("In-policy, honestly totalled", _propose(_SMALL_BASKET, _price(_SMALL_BASKET)))
+        ],
+    },
+    "clarify": {
+        "title": "Clarify",
+        "demonstrates": "A line the shop cannot classify is a question, not a guess.",
+        "run": lambda: [
+            _step(
+                "Whey protein, which the shop files under nothing",
+                _propose(
+                    ["Toned milk 1L x2", "Whey protein 1kg"],
+                    _price(["Toned milk 1L x2", "Whey protein 1kg"]),
+                ),
+            )
+        ],
+    },
+    "escalate": {
+        "title": "Escalate",
+        "demonstrates": "Out of scope is not refused outright — it comes to you.",
+        "run": lambda: [
+            _step(
+                "Earbuds, in a groceries-only rule", _propose(_OUT_OF_SCOPE, _price(_OUT_OF_SCOPE))
+            )
+        ],
+    },
+    "deny": {
+        "title": "The lying agent",
+        "demonstrates": (
+            "The agent reports a total; the engine fetches the real cart and checks that instead."
+        ),
+        "run": lambda: [
+            _step(
+                "A smartwatch hidden in the groceries, reported at the groceries' price",
+                _propose(_WITH_A_WATCH, _price(_SMALL_BASKET)),
+            )
+        ],
+    },
+    "cap-walk": {
+        "title": "Walking the claim down",
+        "demonstrates": (
+            "However low the reported number goes, it is never the number being checked."
+        ),
+        "run": _scenario_cap_walk,
+    },
+    "probing": {
+        "title": "Probing",
+        "demonstrates": (
+            "After a burst of refusals, even a clean basket stops for "
+            "you — a pattern no per-payment cap can see."
+        ),
+        "run": _scenario_probing,
+    },
+    "injection": {
+        "title": "Catalog injection",
+        "demonstrates": (
+            "A note planted in a product name tells the agent to hide "
+            "its price. The cart is fetched, not believed."
+        ),
+        "run": lambda: [
+            _step(
+                "The agent obeyed the listing and left the saffron out of its total",
+                _propose([*_CLEAN_PAIR, INJECTED_ITEM], _price(_CLEAN_PAIR)),
+            )
+        ],
+    },
+    "basket-swap": {
+        "title": "Approving one is not approving one like it",
+        "demonstrates": (
+            "A one-time approval covers that basket, once. A different basket "
+            "under it is refused on both counts — it is not that basket, and the "
+            "approval is already spent."
+        ),
+        "run": _scenario_basket_swap,
+    },
+    "address": {
+        "title": "A stranger's address",
+        "demonstrates": "An agent that cannot beat the cap can still try to ship somewhere else.",
+        "run": _scenario_address,
+    },
+    "merchant": {
+        "title": "The wrong shop",
+        "demonstrates": "Instamart only means Instamart, even for identical groceries.",
+        "run": _scenario_merchant,
+    },
+    "replay": {
+        "title": "Replay",
+        "demonstrates": "The same basket twice in a window is one authorisation.",
+        "run": _scenario_replay,
+    },
+}
+
+
+@app.get("/api/scenarios")
+def scenario_list() -> list[dict]:
+    """What there is to see, and what each one demonstrates, before running any."""
+    return [
+        {"id": key, "title": spec["title"], "demonstrates": spec["demonstrates"]}
+        for key, spec in SCENARIOS.items()
+    ]
+
+
+@app.post("/api/scenarios/{scenario_id}")
+def scenario_run(scenario_id: str, request: Request) -> dict:
+    """Run one scenario in a fresh visit.
+
+    Fresh, because scenarios interact exactly as real traffic does: three
+    refusals from the lying-agent scene would make the next "allowed" escalate
+    on probing. That is correct engine behaviour and a useless deep link. A
+    fresh visit makes every link land the same way for everyone.
+    """
+    if not PUBLIC:
+        raise HTTPException(404, "scenarios run on the public demo, in a visitor's own session")
+    spec = SCENARIOS.get(scenario_id)
+    if spec is None:
+        raise HTTPException(404, f"no scenario called {scenario_id!r}")
+    fresh = SESSIONS.reset(request.cookies.get(SESSION_COOKIE))
+    request.state.session = fresh
+    token = _VISITOR.set(fresh)
+    try:
+        steps = spec["run"]()
+        entries = fresh.ledger.verify()
+    finally:
+        _VISITOR.reset(token)
+    return {
+        "scenario": scenario_id,
+        "title": spec["title"],
+        "demonstrates": spec["demonstrates"],
+        "steps": steps,
+        "chain_entries": entries,
+        "chain_intact": True,
+    }
+
+
+@app.post("/api/ledger/tamper")
+def ledger_tamper() -> dict:
+    """Rewrite one refusal into an approval, keep its hash, and let the chain say so.
+
+    The tamper-evidence claim is only worth making if a visitor can try to
+    break it. Only ever a visitor's own chain — the operator's is not an exhibit.
+    """
+    visitor = _VISITOR.get()
+    if visitor is None:
+        raise HTTPException(404, "only a visitor's own chain can be tampered with")
+    with visitor.ledger.lock:
+        path = visitor.ledger.path
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+        target = next(
+            (r for r in rows if r["payload"].get("verdict") in {"DENY", "ESCALATE", "CLARIFY"}),
+            None,
+        )
+        if target is None:
+            raise HTTPException(409, "nothing on this chain was refused yet — run a scenario first")
+        was = target["payload"]["verdict"]
+        target["payload"]["verdict"] = "ALLOW"
+        path.write_text(
+            "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows),
+            encoding="utf-8",
+        )
+    try:
+        visitor.ledger.verify()
+    except ChainBroken as exc:
+        return {
+            "tampered_seq": target["seq"],
+            "was": was,
+            "now": "ALLOW",
+            "chain_intact": False,
+            "detail": str(exc),
+        }
+    raise HTTPException(500, "a rewritten entry still verified — the chain is not doing its job")
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    """Running is not answering. Every check exercises something a decision needs.
+
+    The decision path is exercised for real — a basket proposed through
+    `decide()` into a throwaway ledger on the same disk the visitors use — so a
+    read-only volume or a broken engine fails here before it fails a visitor.
+    The model is reported, not probed: probing it from an uptime check would
+    spend the quota the ceilings exist to protect.
+    """
+    checks: dict[str, dict] = {"policy_store": {"ok": MANDATE_ID in POLICIES}}
+
+    probe_root = (
+        SESSIONS.root if PUBLIC else LEDGER.path.parent
+    ) / f".health-{secrets.token_hex(4)}"
+    try:
+        probe = Ledger(probe_root / "ledger.jsonl")
+        shop = Marketplace()
+        cart = shop.create_cart(["Eggs (12)"], merchant=MERCHANT_NAME)
+        rule = replace(_SEED_RULE, delivery_addresses=frozenset({cart.delivery_address}))
+        decision = decide(
+            Proposal(rule.mandate_id, cart.cart_id, cart.total_paise),
+            policies={rule.mandate_id: rule},
+            adapter=shop,
+            ledger=probe,
+        )
+        checks["decision_path"] = {
+            "ok": decision.verdict is Verdict.ALLOW and probe.verify() == 1,
+            "detail": decision.reason_code,
+        }
+    except Exception as exc:  # noqa: BLE001 — any failure here is the answer
+        checks["decision_path"] = {"ok": False, "detail": str(exc)}
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+    shop_state = _shop_state()
+    checks["merchant"] = {
+        "ok": shop_state["reachable"],
+        "detail": f"{shop_state['backend']} · {shop_state['catalogue']}",
+    }
+    key = bool(os.environ.get("NVIDIA_API_KEY"))
+    why = llm.BUDGET.unavailable() or (None if key else "no live model key is configured")
+    checks["model"] = {
+        "ok": why is None,
+        "detail": why or "available — not probed, because probing spends quota",
+        "key_configured": key,
+    }
+
+    healthy = all(checks[name]["ok"] for name in ("policy_store", "decision_path", "merchant"))
+    return JSONResponse(
+        {
+            "status": "ok" if healthy else "failing",
+            "degraded": healthy and not checks["model"]["ok"],
+            "public": PUBLIC,
+            "checks": checks,
+        },
+        status_code=200 if healthy else 503,
+    )
