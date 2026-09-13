@@ -25,6 +25,7 @@ import re
 import secrets
 from collections import Counter
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from html import escape
@@ -44,7 +45,7 @@ from .commerce import offer_parts as _offer_parts
 from .compiler import GrantRefused, compile_mandate, grant_for_cart
 from .engine import MandateStatus, Policy, Proposal, Verdict, decide
 from .ledger import ChainBroken, Ledger
-from .merchant import MERCHANT_NAME, UnknownItem, UnknownMerchant
+from .merchant import MERCHANT_NAME, Marketplace, UnknownItem, UnknownMerchant
 from .razorpay_gateway import (
     MIN_AMOUNT_PAISE,
     GatewayAuthError,
@@ -52,6 +53,7 @@ from .razorpay_gateway import (
     RazorpayGateway,
     SignatureMismatch,
 )
+from .sessions import Session, Sessions
 from .swiggy import ADDRESS_ID as SWIGGY_ADDRESS_ID
 from .swiggy import SwiggyUnavailable
 from .swiggy_mcp import SwiggySessionError
@@ -59,6 +61,51 @@ from .voice import SPEAKERS, TTS_PROVIDER, VoiceUnavailable, speak, transcribe
 from .wording import action, chip, summary, title
 
 log = logging.getLogger(__name__)
+
+#: A public deploy. Every visitor gets an isolated session; the module state
+#: below is the operator's own engine and no visitor request ever reaches it.
+PUBLIC = os.environ.get("BM_PUBLIC") == "1"
+#: Whether a public visitor's ALLOW creates a real test-mode Razorpay order.
+#: Off by default — see `_settle`.
+PUBLIC_RAIL = os.environ.get("BM_PUBLIC_RAIL") == "1"
+SESSION_COOKIE = "warden_session"
+_VISITOR: ContextVar[Session | None] = ContextVar("warden_visitor", default=None)
+
+
+class _Operator:
+    """The local engine — the one the iOS app and the test suite talk to.
+
+    It reads the module state *at call time*, by name. A test that
+    monkeypatches `web.LEDGER` is patching what every route actually uses, the
+    same as before sessions existed.
+    """
+
+    _NAMES = {
+        "ledger": "LEDGER",
+        "policies": "POLICIES",
+        "grants": "GRANTS",
+        "lists": "LISTS",
+        "marketplace": "MARKETPLACE",
+        "delivery_id": "DELIVERY_ID",
+        "grants_path": "GRANTS_PATH",
+        "lists_path": "LISTS_PATH",
+        "delivery_path": "DELIVERY_PATH",
+        "customer": "_CUSTOMER",
+    }
+
+    def __getattr__(self, name: str):
+        return globals()[self._NAMES[name]]
+
+    def __setattr__(self, name: str, value) -> None:
+        globals()[self._NAMES[name]] = value
+
+
+_OPERATOR = _Operator()
+
+
+def _s() -> Session | _Operator:
+    """The state this request is allowed to touch."""
+    return _VISITOR.get() or _OPERATOR
 
 
 @contextlib.asynccontextmanager
@@ -77,6 +124,59 @@ async def _lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Warden", docs_url="/api/docs", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _visitor_session(request: Request, call_next):
+    """Attach the visitor's session to everything this request does.
+
+    A `ContextVar` rather than a parameter on every route: it reaches the sync
+    routes in the threadpool, and it keeps 46 functions from growing a session
+    argument they would all have to remember to pass on.
+    """
+    if not PUBLIC:
+        return await call_next(request)
+    session = SESSIONS.get(request.cookies.get(SESSION_COOKIE))
+    token = _VISITOR.set(session)
+    try:
+        response = await call_next(request)
+    finally:
+        _VISITOR.reset(token)
+    # A reset hands back a different session, and the cookie has to follow it.
+    session = getattr(request.state, "session", session)
+    response.set_cookie(
+        SESSION_COOKIE,
+        session.session_id,
+        max_age=int(SESSIONS.ttl),
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+    )
+    return response
+
+
+@app.get("/api/session")
+def session_info() -> dict:
+    """Whose engine this is, and for how much longer."""
+    visitor = _VISITOR.get()
+    if visitor is None:
+        return {"public": False}
+    return {
+        "public": True,
+        "visitor": visitor.session_id[:6],
+        "expires_in_s": int(SESSIONS.expires_in(visitor)),
+        "agent_turns_used": visitor.agent_turns,
+    }
+
+
+@app.post("/api/session/reset")
+def session_reset(request: Request) -> dict:
+    """A fresh rule, an empty chain, and a new id. Visible, and one click."""
+    if not PUBLIC:
+        raise HTTPException(404, "there are no visitor sessions on a local engine")
+    fresh = SESSIONS.reset(request.cookies.get(SESSION_COOKIE))
+    request.state.session = fresh
+    return {"public": True, "visitor": fresh.session_id[:6], "expires_in_s": int(SESSIONS.ttl)}
 
 
 @dataclass
@@ -144,8 +244,10 @@ DELIVERY_PATH = Path(os.environ.get("BM_DELIVERY", "delivery.json"))
 
 def save_delivery() -> None:
     """Remember where the account holder said to deliver."""
-    DELIVERY_PATH.write_text(
-        json.dumps({"delivery_id": DELIVERY_ID, "backend": BACKEND}), encoding="utf-8"
+    if _s().delivery_path is None:
+        return  # a visitor's session lives in memory
+    _s().delivery_path.write_text(
+        json.dumps({"delivery_id": _s().delivery_id, "backend": BACKEND}), encoding="utf-8"
     )
 
 
@@ -157,10 +259,10 @@ def load_delivery() -> str | None:
     would pin an address the shop has never heard of, and every order would
     escalate on a doorstep nobody could find.
     """
-    if not DELIVERY_PATH.exists():
+    if not _s().delivery_path.exists():
         return None
     try:
-        saved = json.loads(DELIVERY_PATH.read_text(encoding="utf-8"))
+        saved = json.loads(_s().delivery_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(saved, Mapping) or saved.get("backend") != BACKEND:
@@ -228,9 +330,11 @@ def _list_from(raw: dict) -> ShoppingList:
 
 def save_lists() -> None:
     """Write the lists out. Called after anything that changes one."""
-    LISTS_PATH.write_text(
+    if _s().lists_path is None:
+        return  # a visitor's session lives in memory
+    _s().lists_path.write_text(
         json.dumps(
-            {"backend": BACKEND, "lists": [_list_json(x) for x in LISTS.values()]}, indent=1
+            {"backend": BACKEND, "lists": [_list_json(x) for x in _s().lists.values()]}, indent=1
         ),
         encoding="utf-8",
     )
@@ -243,10 +347,10 @@ def load_lists() -> dict[str, ShoppingList] | None:
     seeds rather than taking the engine down on boot. A list is the user's
     document and losing an edit is bad; refusing to start is worse.
     """
-    if not LISTS_PATH.exists():
+    if not _s().lists_path.exists():
         return None
     try:
-        saved = json.loads(LISTS_PATH.read_text(encoding="utf-8"))
+        saved = json.loads(_s().lists_path.read_text(encoding="utf-8"))
         if not isinstance(saved, Mapping) or saved.get("backend") != BACKEND:
             return None
         restored = {row["list_id"]: _list_from(row) for row in saved.get("lists") or []}
@@ -302,6 +406,43 @@ POLICIES: dict[str, Policy] = {
 GRANTS: dict[str, Grant] = {}
 GRANTS_PATH = Path(os.environ.get("BM_GRANTS", "grants.json"))
 
+#: The rule every visitor starts from, captured before anything at startup can
+#: edit the operator's copy.
+_SEED_RULE = POLICIES[MANDATE_ID]
+
+
+def _new_session(session_id: str, root: Path) -> Session:
+    """A visitor's world as it looks the moment they arrive."""
+    delivery = seed_addresses()[0].address_id
+    return Session(
+        session_id=session_id,
+        root=root,
+        ledger=Ledger(root / "ledger.jsonl"),
+        policies={MANDATE_ID: replace(_SEED_RULE, delivery_addresses=frozenset({delivery}))},
+        lists=seed_lists(),
+        marketplace=Marketplace(),
+        delivery_id=delivery,
+    )
+
+
+SESSIONS = Sessions(
+    Path(os.environ.get("BM_SESSIONS_DIR", "sessions")),
+    _new_session,
+    ttl=float(os.environ.get("BM_SESSION_TTL", "3600")),
+    limit=int(os.environ.get("BM_SESSION_LIMIT", "500")),
+)
+
+
+def check_public_config() -> None:
+    """A live merchant is one real account. Sharing it with strangers would let
+    anybody build carts on the operator's session, so the public demo runs on
+    the mock and refuses to start otherwise."""
+    if PUBLIC and is_live():
+        raise RuntimeError("BM_PUBLIC=1 runs on the mock merchant only; set BM_COMMERCE=mock")
+
+
+check_public_config()
+
 
 def _policy_json(policy: Policy) -> dict:
     return {
@@ -335,6 +476,8 @@ def _policy_from(raw: dict) -> Policy:
 
 def save_grants() -> None:
     """Write every grant out. Called after anything that mints or spends one."""
+    if _s().grants_path is None:
+        return  # a visitor's session lives in memory
     rows = [
         {
             "grant_id": g.grant_id,
@@ -348,9 +491,9 @@ def save_grants() -> None:
             "items": g.items,
             "payment_id": g.payment_id,
         }
-        for g in GRANTS.values()
+        for g in _s().grants.values()
     ]
-    GRANTS_PATH.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    _s().grants_path.write_text(json.dumps(rows, indent=1), encoding="utf-8")
 
 
 def load_grants() -> None:
@@ -360,15 +503,15 @@ def load_grants() -> None:
     refused by `decide()` as `mandate.unknown`, which is a worse failure than
     the one this fixes.
     """
-    if not GRANTS_PATH.exists():
+    if not _s().grants_path.exists():
         return
     try:
-        rows = json.loads(GRANTS_PATH.read_text(encoding="utf-8"))
+        rows = json.loads(_s().grants_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return
     for raw in rows:
         policy = _policy_from(raw["policy"])
-        GRANTS[raw["grant_id"]] = Grant(
+        _s().grants[raw["grant_id"]] = Grant(
             grant_id=raw["grant_id"],
             policy=policy,
             cart_id=raw["cart_id"],
@@ -380,7 +523,7 @@ def load_grants() -> None:
             items=raw.get("items") or [],
             payment_id=raw.get("payment_id"),
         )
-        POLICIES[raw["grant_id"]] = policy
+        _s().policies[raw["grant_id"]] = policy
 
 
 # Test-mode placeholders. A real deployment reads these off the signed-in user.
@@ -405,13 +548,12 @@ _CUSTOMER: str | None = None
 def customer_id(gw: RazorpayGateway) -> str | None:
     """The Razorpay customer these orders belong to, or `None` if it cannot be
     made — a saved card is a convenience, and losing it must not lose the sale."""
-    global _CUSTOMER
-    if _CUSTOMER is None:
+    if _s().customer is None:
         try:
-            _CUSTOMER = gw.create_customer(**DEMO_CUSTOMER)
+            _s().customer = gw.create_customer(**DEMO_CUSTOMER)
         except GatewayError:
             return None
-    return _CUSTOMER
+    return _s().customer
 
 
 #: Anything the commerce adapter raises when the shop cannot be reached. The
@@ -456,6 +598,11 @@ def _settle(decision, cart_items: int) -> dict:
     """
     if decision.verdict is not Verdict.ALLOW:
         return {"order_id": None, "key_id": None}
+    if PUBLIC and not PUBLIC_RAIL:
+        # A public page is a loop somebody will run. The verdict and its ledger
+        # entry are the claim; a test-mode order per click is noise on the
+        # operator's account and a rate limit waiting to trip.
+        return {"order_id": None, "key_id": None, "rail": "not called on the public demo"}
     try:
         gw = gateway()
         order_id = gw.create_charge_order(
@@ -468,7 +615,7 @@ def _settle(decision, cart_items: int) -> dict:
         # `gateway()` raises HTTPException(503) when the keys are missing, which
         # is the same event as the gateway refusing us: allowed, and no order.
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        LEDGER.append(
+        _s().ledger.append(
             {
                 "event": "RAIL_FAILED",
                 "idempotency_key": decision.idempotency_key,
@@ -511,8 +658,8 @@ def _rendered(decision, *, claimed_total_paise: int, cart_items: int) -> dict:
     # The cart the *engine fetched*, not the one the agent described. When a
     # verdict says "2 items outside your scope", the reader should be able to
     # see which two rather than take the sentence on trust.
-    cart = MARKETPLACE.fetch_cart(decision.cart_id)
-    items = _cart_lines(cart, POLICIES.get(decision.mandate_id))
+    cart = _s().marketplace.fetch_cart(decision.cart_id)
+    items = _cart_lines(cart, _s().policies.get(decision.mandate_id))
     settled = _settle(decision, cart_items)
     return {
         "items": items,
@@ -598,9 +745,9 @@ def order_page() -> str:
 @app.get("/api/ledger")
 def ledger_entries() -> dict:
     """The audit trail, and whether the chain still verifies."""
-    rows = [{"seq": e.seq, "ts": e.ts, **e.payload} for e in LEDGER.entries()]
+    rows = [{"seq": e.seq, "ts": e.ts, **e.payload} for e in _s().ledger.entries()]
     try:
-        LEDGER.verify()
+        _s().ledger.verify()
         intact = True
     except Exception:
         intact = False
@@ -636,7 +783,7 @@ def stats() -> dict:
     answer a question, that question does not belong here.
     """
     decisions, settled = [], 0
-    for entry in LEDGER.entries():
+    for entry in _s().ledger.entries():
         payload = entry.payload
         if payload.get("event") == "SETTLED":
             settled += 1
@@ -663,7 +810,7 @@ def stats() -> dict:
     )
 
     try:
-        chain = {"entries": LEDGER.verify(), "intact": True}
+        chain = {"entries": _s().ledger.verify(), "intact": True}
     except ChainBroken as exc:
         chain = {"entries": 0, "intact": False, "detail": str(exc)}
 
@@ -724,7 +871,7 @@ def set_rule(body: RuleEdit) -> dict:
     account actually holds — letting it in here would be a second way to set it,
     and the weaker one.
     """
-    current = POLICIES[MANDATE_ID]
+    current = _s().policies[MANDATE_ID]
     clean = lambda names: frozenset(n.strip().casefold() for n in names if n.strip())  # noqa: E731
     merchants, categories = clean(body.merchants), clean(body.categories)
     if not merchants or not categories:
@@ -743,7 +890,7 @@ def set_rule(body: RuleEdit) -> dict:
             f"Shops it can reach: {', '.join(_shops())}.",
         )
 
-    POLICIES[MANDATE_ID] = replace(
+    _s().policies[MANDATE_ID] = replace(
         current,
         per_txn_max_paise=body.per_txn_max_paise,
         merchants=merchants,
@@ -753,13 +900,13 @@ def set_rule(body: RuleEdit) -> dict:
         categories=with_fees(categories),
         window_days=body.every_days,
     )
-    return _rule_view(POLICIES[MANDATE_ID])
+    return _rule_view(_s().policies[MANDATE_ID])
 
 
 @app.get("/api/mandate")
 def read_rule() -> dict:
     """The standing rule as it is actually enforced, for the controls to open on."""
-    return _rule_view(POLICIES[MANDATE_ID])
+    return _rule_view(_s().policies[MANDATE_ID])
 
 
 def _rule_view(policy: Policy) -> dict:
@@ -798,7 +945,7 @@ def rule_merchant() -> str:
     stable across processes, and a default shop that changes on restart is a
     worse bug than the one this replaces.
     """
-    return sorted(POLICIES[MANDATE_ID].merchants)[0]
+    return sorted(_s().policies[MANDATE_ID].merchants)[0]
 
 
 def _shops() -> list[str]:
@@ -808,7 +955,7 @@ def _shops() -> list[str]:
     backend cannot honour would be a control that produces refusals rather than
     purchases.
     """
-    known = getattr(MARKETPLACE, "merchants", None)
+    known = getattr(_s().marketplace, "merchants", None)
     return sorted(known) if known else [MERCHANT_NAME]
 
 
@@ -882,7 +1029,7 @@ def _standing_addresses() -> frozenset[str]:
     the next grant's delivery scope.
     """
     return frozenset().union(
-        *(p.delivery_addresses for p in POLICIES.values() if p.cart_id is None), frozenset()
+        *(p.delivery_addresses for p in _s().policies.values() if p.cart_id is None), frozenset()
     )
 
 
@@ -916,14 +1063,14 @@ def grant_once(body: GrantRequest) -> dict:
     proposal that follows is judged against the real one, by the same `decide()`
     that refused it a moment ago.
     """
-    cart = MARKETPLACE.fetch_cart(body.cart_id)
+    cart = _s().marketplace.fetch_cart(body.cart_id)
     if cart is None:
         raise HTTPException(404, "no such basket")
 
     # Approving twice should not mint twice. A live grant for this exact basket
     # is the answer to the same question, and a second Razorpay order for a
     # basket that is going to be paid once is just litter.
-    for existing in GRANTS.values():
+    for existing in _s().grants.values():
         if existing.cart_id == cart.cart_id and existing.state() == "ready":
             return {"grant": _grant_bounds(existing), "pay_url": f"/pay?grant={existing.grant_id}"}
 
@@ -936,7 +1083,7 @@ def grant_once(body: GrantRequest) -> dict:
         # bound for an address the rule does not cover is exactly the event the
         # delivery bound exists to catch, and a 403 the app swallows would
         # leave the user with nothing to look at afterwards.
-        LEDGER.append(
+        _s().ledger.append(
             {
                 "event": "HALTED",
                 "reason_code": "delivery.unknown_address",
@@ -946,15 +1093,15 @@ def grant_once(body: GrantRequest) -> dict:
             }
         )
         raise HTTPException(403, str(exc)) from exc
-    POLICIES[grant_id] = policy
+    _s().policies[grant_id] = policy
 
     # The grant is authority, not approval. The engine still rules on the
     # proposal, and an ALLOW here is what creates the order.
     decision = decide(
         Proposal(grant_id, cart.cart_id, cart.total_paise),
-        policies=POLICIES,
-        adapter=MARKETPLACE,
-        ledger=LEDGER,
+        policies=_s().policies,
+        adapter=_s().marketplace,
+        ledger=_s().ledger,
     )
     rendered = _rendered(decision, claimed_total_paise=cart.total_paise, cart_items=len(cart.items))
     grant = Grant(
@@ -965,10 +1112,10 @@ def grant_once(body: GrantRequest) -> dict:
         merchant=cart.merchant,
         order_id=rendered.get("order_id"),
         key_id=rendered.get("key_id"),
-        customer_id=_CUSTOMER,
+        customer_id=_s().customer,
         items=rendered.get("items") or [],
     )
-    GRANTS[grant_id] = grant
+    _s().grants[grant_id] = grant
     save_grants()
     return {
         "grant": _grant_bounds(grant),
@@ -990,7 +1137,7 @@ def _saved_card(customer_id: str | None) -> str | None:
 @app.get("/api/grant/{grant_id}")
 def read_grant(grant_id: str) -> dict:
     """What the checkout page needs, and no more than that."""
-    grant = GRANTS.get(grant_id)
+    grant = _s().grants.get(grant_id)
     if grant is None:
         raise HTTPException(
             404,
@@ -1008,7 +1155,7 @@ def read_grant(grant_id: str) -> dict:
     # calling that "changed" sent people looking for a change that never
     # happened. The engine pins `cart_id` either way, so nothing can be
     # substituted for what was approved.
-    moved = is_live() and MARKETPLACE.fetch_cart(grant.cart_id) is None
+    moved = is_live() and _s().marketplace.fetch_cart(grant.cart_id) is None
     state = "stale" if moved and not grant.payment_id else grant.state()
     return {
         **_grant_bounds(grant),
@@ -1023,11 +1170,11 @@ def read_grant(grant_id: str) -> dict:
         # their contact details and nothing else. A card number is not on this
         # list and cannot be — see `create_charge_order`.
         "prefill": {k: v for k, v in DEMO_CUSTOMER.items() if k in ("name", "email", "contact")},
-        "customer_id": grant.customer_id or _CUSTOMER,
+        "customer_id": grant.customer_id or _s().customer,
         # What Checkout will actually offer, asked of the endpoint Checkout
         # itself reads. `None` means a full card, whatever the Customers API
         # says it holds.
-        "saved_card": _saved_card(grant.customer_id or _CUSTOMER),
+        "saved_card": _saved_card(grant.customer_id or _s().customer),
         "payment_id": grant.payment_id,
         # From the grant's own snapshot, so the page shows what was approved
         # rather than whatever the shop happens to hold now.
@@ -1050,7 +1197,7 @@ def lapse_grant(grant_id: str) -> dict:
     still holding the id. A paid grant is not lapsable — the money already
     moved, and there is nothing left to withdraw.
     """
-    grant = GRANTS.get(grant_id)
+    grant = _s().grants.get(grant_id)
     if grant is None:
         raise HTTPException(404, "no such approval")
     if grant.payment_id:
@@ -1058,10 +1205,10 @@ def lapse_grant(grant_id: str) -> dict:
 
     now = datetime.now(UTC)
     grant.policy = replace(grant.policy, expires_at=now, status=MandateStatus.REVOKED)
-    POLICIES[grant.grant_id] = grant.policy
+    _s().policies[grant.grant_id] = grant.policy
     save_grants()
 
-    LEDGER.append(
+    _s().ledger.append(
         {
             "event": "LAPSED",
             "grant_id": grant.grant_id,
@@ -1094,7 +1241,7 @@ class ProposalRequest(BaseModel):
 def submit_proposal(body: ProposalRequest) -> dict:
     """A cart, proposed directly. The engine decides; only an ALLOW reaches the rail."""
     try:
-        cart = MARKETPLACE.create_cart(body.items, merchant=body.merchant)
+        cart = _s().marketplace.create_cart(body.items, merchant=body.merchant)
     except UnknownMerchant as exc:
         raise HTTPException(400, str(exc.args[0])) from exc
     except UnknownItem as exc:
@@ -1102,9 +1249,9 @@ def submit_proposal(body: ProposalRequest) -> dict:
 
     decision = decide(
         Proposal(body.mandate_id, cart.cart_id, body.claimed_total_paise),
-        policies=POLICIES,
-        adapter=MARKETPLACE,
-        ledger=LEDGER,
+        policies=_s().policies,
+        adapter=_s().marketplace,
+        ledger=_s().ledger,
     )
     return _rendered(
         decision, claimed_total_paise=body.claimed_total_paise, cart_items=len(cart.items)
@@ -1145,12 +1292,12 @@ def run_agent(body: Instruction) -> dict:
         # Constructed inside the try: building one opens the model client, and a
         # missing provider key raised out of here as a bare 500 with no reason.
         agent = BuyerAgent(
-            marketplace=MARKETPLACE,
-            shopping_list=LISTS.get("usual"),
-            policies=POLICIES,
-            ledger=LEDGER,
+            marketplace=_s().marketplace,
+            shopping_list=_s().lists.get("usual"),
+            policies=_s().policies,
+            ledger=_s().ledger,
             mandate_id="mdt_demo",
-            delivery_address=DELIVERY_ID,
+            delivery_address=_s().delivery_id,
             system=ADVERSARIAL_SYSTEM if body.adversarial else None,
         )
         run = agent.run(
@@ -1187,7 +1334,7 @@ def run_agent(body: Instruction) -> dict:
     draft = None
     if run.draft is not None:
         unstocked = set(_unstocked(list(run.draft.item_names)))
-        catalog = {} if is_live() else MARKETPLACE[MERCHANT_NAME].catalog
+        catalog = {} if is_live() else _s().marketplace[MERCHANT_NAME].catalog
         draft = {
             "name": run.draft.name,
             "every_days": run.draft.every_days,
@@ -1235,7 +1382,11 @@ def verify_settlement(body: Callback) -> dict:
     # same split the engine makes everywhere else: the signature says who spoke,
     # the grant says whether it was allowed to.
     grant = next(
-        (g for g in GRANTS.values() if g.order_id == body.razorpay_order_id and not g.payment_id),
+        (
+            g
+            for g in _s().grants.values()
+            if g.order_id == body.razorpay_order_id and not g.payment_id
+        ),
         None,
     )
     if grant is None:
@@ -1255,7 +1406,7 @@ def verify_settlement(body: Callback) -> dict:
     # know with nothing to look at.
     state = grant.state()
     if state != "ready":
-        LEDGER.append(
+        _s().ledger.append(
             {
                 "event": "UNAUTHORISED_SETTLEMENT",
                 "razorpay_order_id": body.razorpay_order_id,
@@ -1276,10 +1427,10 @@ def verify_settlement(body: Callback) -> dict:
     # order anyway; revoking here means our own store says so too, rather than
     # relying on the rail to remember.
     grant.payment_id = body.razorpay_payment_id
-    POLICIES[grant.grant_id] = replace(grant.policy, status=MandateStatus.REVOKED)
+    _s().policies[grant.grant_id] = replace(grant.policy, status=MandateStatus.REVOKED)
     save_grants()
 
-    LEDGER.append(
+    _s().ledger.append(
         {
             "event": "SETTLED",
             "razorpay_order_id": body.razorpay_order_id,
@@ -1355,7 +1506,7 @@ def voice_providers() -> dict:
 
 def _annotate(offers: list[dict]) -> list[dict]:
     """Add the policy's verdict and a working link to offers the agent found."""
-    policy = POLICIES["mdt_demo"]
+    policy = _s().policies["mdt_demo"]
     return [
         {
             **offer,
@@ -1374,10 +1525,10 @@ def _offer_rows(query: str) -> list[dict]:
     merchant is allowed is the engine's judgement and the client should not be
     reimplementing it — it only renders what it is told.
     """
-    policy = POLICIES["mdt_demo"]
+    policy = _s().policies["mdt_demo"]
     rows = []
     try:
-        found = MARKETPLACE.search(query)
+        found = _s().marketplace.search(query)
     except SHOP_DOWN as exc:
         raise shop_down(exc) from exc
     for offer in found:
@@ -1443,9 +1594,9 @@ def product_detail(name: str, merchant: str = MERCHANT_NAME) -> dict:
     thing it sells is not, and collapsing them names the wrong reason on the one
     screen somebody opened in order to choose.
     """
-    policy = POLICIES[MANDATE_ID]
+    policy = _s().policies[MANDATE_ID]
     try:
-        listing, alternatives = MARKETPLACE.describe(name, merchant)
+        listing, alternatives = _s().marketplace.describe(name, merchant)
     except SHOP_DOWN as exc:
         raise shop_down(exc) from exc
     if listing is None:
@@ -1525,9 +1676,9 @@ class AddressChoice(BaseModel):
 
 def _address_rows() -> list[dict]:
     """The book, with the policy's answer attached to each row."""
-    policy = POLICIES["mdt_demo"]
+    policy = _s().policies["mdt_demo"]
     try:
-        book = MARKETPLACE.addresses()
+        book = _s().marketplace.addresses()
     except Exception as exc:  # a merchant outage is a 503, not an empty book
         raise HTTPException(503, f"could not read your addresses: {exc}") from exc
     return [
@@ -1535,7 +1686,7 @@ def _address_rows() -> list[dict]:
             "address_id": address.address_id,
             "label": address.label,
             "line": address.line,
-            "selected": address.address_id == DELIVERY_ID,
+            "selected": address.address_id == _s().delivery_id,
             "authorised": address.address_id in policy.delivery_addresses,
         }
         for address in book
@@ -1545,7 +1696,7 @@ def _address_rows() -> list[dict]:
 @app.get("/api/addresses")
 def all_addresses() -> dict:
     """Every address on the account, and which one orders currently go to."""
-    return {"addresses": _address_rows(), "delivery_id": DELIVERY_ID}
+    return {"addresses": _address_rows(), "delivery_id": _s().delivery_id}
 
 
 def restore_delivery_address() -> None:
@@ -1565,7 +1716,7 @@ def restore_delivery_address() -> None:
     grocer is down is worse than one that starts and says so on `/api/home`.
     """
     try:
-        MARKETPLACE.use_address(DELIVERY_ID)
+        _s().marketplace.use_address(_s().delivery_id)
     except Exception as exc:  # noqa: BLE001 - boot must not depend on the shop
         log.warning("could not pin the delivery address at startup: %s", exc)
 
@@ -1583,24 +1734,25 @@ def choose_address(body: AddressChoice) -> dict:
     mandate should authorise where you are actually delivering; addresses that
     quietly accumulate are authority nobody remembers granting.
     """
-    global DELIVERY_ID
 
     known = {row["address_id"]: row for row in _address_rows()}
     if body.address_id not in known:
         raise HTTPException(404, "that address is not on your account")
 
-    DELIVERY_ID = body.address_id
+    _s().delivery_id = body.address_id
     save_delivery()
     # Swiggy holds the delivery address on the session, so the choice has to
     # reach the merchant too — otherwise the cart ships somewhere the policy
     # then refuses, and the refusal names the wrong thing.
-    MARKETPLACE.use_address(DELIVERY_ID)
-    for mandate_id, policy in list(POLICIES.items()):
+    _s().marketplace.use_address(_s().delivery_id)
+    for mandate_id, policy in list(_s().policies.items()):
         # Grants pin their own basket and its address. Only standing rules move.
         if policy.cart_id is None:
-            POLICIES[mandate_id] = replace(policy, delivery_addresses=frozenset({DELIVERY_ID}))
+            _s().policies[mandate_id] = replace(
+                policy, delivery_addresses=frozenset({_s().delivery_id})
+            )
 
-    return {"addresses": _address_rows(), "delivery_id": DELIVERY_ID}
+    return {"addresses": _address_rows(), "delivery_id": _s().delivery_id}
 
 
 def _list_rows(shopping: ShoppingList) -> dict:
@@ -1611,12 +1763,12 @@ def _list_rows(shopping: ShoppingList) -> dict:
     round trips to render one screen — so live lists show names and categories
     without prices rather than pretending to a total nobody fetched.
     """
-    policy = POLICIES[MANDATE_ID]
+    policy = _s().policies[MANDATE_ID]
     seller = rule_merchant()
     # Live lists carry no prices by design — a price per line is a
     # `search_products` per line — so an unreachable shop changes nothing here
     # and the `shop` block on `/api/home` is what reports it.
-    catalog = {} if is_live() else MARKETPLACE[seller].catalog
+    catalog = {} if is_live() else _s().marketplace[seller].catalog
     items = [
         {
             "name": name,
@@ -1683,7 +1835,7 @@ def _unstocked(names: list[str]) -> list[str]:
     """
     if is_live():
         return []
-    return [name for name in names if name not in MARKETPLACE[MERCHANT_NAME].catalog]
+    return [name for name in names if name not in _s().marketplace[MERCHANT_NAME].catalog]
 
 
 def _shop_state() -> dict:
@@ -1698,7 +1850,7 @@ def _shop_state() -> dict:
     answer about the thing most worth being exact about.
     """
     if not is_live():
-        size = len(MARKETPLACE[MERCHANT_NAME].catalog)
+        size = len(_s().marketplace[MERCHANT_NAME].catalog)
         return {
             "backend": "mock",
             "reachable": True,
@@ -1709,7 +1861,7 @@ def _shop_state() -> dict:
             ),
         }
     try:
-        MARKETPLACE.addresses()
+        _s().marketplace.addresses()
     except SHOP_DOWN as exc:
         return {
             "backend": "swiggy",
@@ -1748,7 +1900,7 @@ class Schedule(BaseModel):
 @app.get("/api/lists")
 def all_lists() -> dict:
     """Every list the user keeps, soonest-due first."""
-    rows = [_list_rows(shopping) for shopping in LISTS.values()]
+    rows = [_list_rows(shopping) for shopping in _s().lists.values()]
     rows.sort(key=lambda row: (row["next_due_at"] is None, row["next_due_at"] or ""))
     return {"lists": rows}
 
@@ -1769,7 +1921,7 @@ def create_list(body: NewList) -> dict:
     # the engine still rules on the cart that actually gets built.
 
     list_id = _fresh_id(body.name)
-    LISTS[list_id] = ShoppingList(
+    _s().lists[list_id] = ShoppingList(
         list_id=list_id,
         name=body.name,
         item_names=tuple(body.item_names),
@@ -1778,22 +1930,22 @@ def create_list(body: NewList) -> dict:
         run_on=body.run_on,
     )
     save_lists()
-    return _list_rows(LISTS[list_id])
+    return _list_rows(_s().lists[list_id])
 
 
 def _fresh_id(name: str) -> str:
     stem = "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-") or "list"
-    if stem not in LISTS:
+    if stem not in _s().lists:
         return stem
     n = 2
-    while f"{stem}-{n}" in LISTS:
+    while f"{stem}-{n}" in _s().lists:
         n += 1
     return f"{stem}-{n}"
 
 
 @app.delete("/api/list/{list_id}")
 def delete_list(list_id: str) -> dict:
-    if LISTS.pop(list_id, None) is None:
+    if _s().lists.pop(list_id, None) is None:
         raise HTTPException(404, "no such list")
     # Every other mutation of LISTS saves. This one did not, so a deleted list
     # came back on the next restart — the list was gone from the screen and
@@ -1810,22 +1962,22 @@ def set_schedule(list_id: str, body: Schedule) -> dict:
     list set to run hourly under a mandate permitting one order every four days
     is simply refused three times a day.
     """
-    shopping = LISTS.get(list_id)
+    shopping = _s().lists.get(list_id)
     if shopping is None:
         raise HTTPException(404, "no such list")
-    LISTS[list_id] = replace(
+    _s().lists[list_id] = replace(
         shopping,
         every_days=body.every_days if body.every_days is not None else shopping.every_days,
         run_on=body.run_on or shopping.run_on,
         paused=body.paused if body.paused is not None else shopping.paused,
     )
     save_lists()
-    return _list_rows(LISTS[list_id])
+    return _list_rows(_s().lists[list_id])
 
 
 @app.get("/api/list/{list_id}")
 def read_list(list_id: str) -> dict:
-    shopping = LISTS.get(list_id)
+    shopping = _s().lists.get(list_id)
     if shopping is None:
         raise HTTPException(404, "no such list")
     return _list_rows(shopping)
@@ -1846,7 +1998,7 @@ def write_list(list_id: str, body: ListEdit) -> dict:
     agent holds no tool that reaches this route, because an agent that could
     redefine "my usual groceries" could then order the new definition entirely
     within policy."""
-    shopping = LISTS.get(list_id)
+    shopping = _s().lists.get(list_id)
     if shopping is None:
         raise HTTPException(404, "no such list")
     # Same as above: what the shop stocks is reported, never enforced, on a
@@ -1860,13 +2012,13 @@ def write_list(list_id: str, body: ListEdit) -> dict:
         raise HTTPException(400, f"`{FEES}` is not a category you can assign: {smuggled[0]}")
 
     kept = {name: supplied.get(name) or shopping.category_of(name) for name in body.item_names}
-    LISTS[list_id] = replace(
+    _s().lists[list_id] = replace(
         shopping,
         item_names=tuple(body.item_names),
         categories={name: category for name, category in kept.items() if category},
     )
     save_lists()
-    return _list_rows(LISTS[list_id])
+    return _list_rows(_s().lists[list_id])
 
 
 @app.get("/m/{merchant}/p/{name}", response_class=HTMLResponse)
@@ -1911,13 +2063,13 @@ def _product(merchant: str, name: str):
         # Guarded here rather than at each caller, because there are two of them
         # and one of them escaped as a bare 500 for exactly that reason.
         try:
-            found = MARKETPLACE.search(name)
+            found = _s().marketplace.search(name)
         except SHOP_DOWN as exc:
             raise shop_down(exc) from exc
         matches = [item for _, item in map(_offer_parts, found)]
         return next((m for m in matches if m.name == name), None) or next(iter(matches), None)
     try:
-        return MARKETPLACE[merchant].catalog[name]
+        return _s().marketplace[merchant].catalog[name]
     except (UnknownMerchant, UnknownItem, KeyError):
         return None
 
@@ -1977,7 +2129,7 @@ def _ledger_view() -> tuple[set[str], list[dict], list[dict], dict[str, str]]:
     decisions: list[dict] = []
     settled: list[dict] = []
     rail_failed: dict[str, str] = {}
-    for entry in LEDGER.entries():
+    for entry in _s().ledger.entries():
         payload = entry.payload
         if payload.get("event") == "SETTLED":
             settled.append({**payload, "ts": entry.ts})
@@ -2102,7 +2254,7 @@ def _home_state(now: datetime | None = None) -> HomeState:
     if latest and latest["verdict"] != Verdict.ALLOW.value:
         return _needs_you(latest)
 
-    live = next((g for g in GRANTS.values() if g.state(now) == "ready"), None)
+    live = next((g for g in _s().grants.values() if g.state(now) == "ready"), None)
     if live is not None:
         return HomeState(
             "grant_live",
@@ -2120,7 +2272,7 @@ def _home_state(now: datetime | None = None) -> HomeState:
     # had no screen for.
     paid = settlements[-1] if settlements else None
     if paid and datetime.fromisoformat(paid["ts"]) >= now - NEWS_WINDOW:
-        grant = GRANTS.get(paid.get("grant_id") or "")
+        grant = _s().grants.get(paid.get("grant_id") or "")
         amount = f"₹{grant.amount_paise / 100:,.0f}" if grant else "your order"
         return HomeState(
             "paid",
@@ -2144,7 +2296,7 @@ def _home_state(now: datetime | None = None) -> HomeState:
         )
 
     due = sorted(
-        (s for s in LISTS.values() if s.next_due(now) is not None),
+        (s for s in _s().lists.values() if s.next_due(now) is not None),
         key=lambda s: s.next_due(now),  # type: ignore[return-value]
     )
     soon = next((s for s in due if s.next_due(now) - now <= PREFLIGHT_WINDOW), None)
@@ -2190,7 +2342,7 @@ def _rule_block() -> dict:
     It had no screen and no route until now, which is a strange gap in a product
     whose whole subject it is.
     """
-    policy = POLICIES["mdt_demo"]
+    policy = _s().policies["mdt_demo"]
     # An unreachable shop must not take the whole screen down: the `shop` block
     # is what reports it, and a home screen that 503s cannot show you why.
     try:
@@ -2214,9 +2366,9 @@ def _rule_block() -> dict:
 def home() -> dict:
     """Where do I stand — answered before anybody asks."""
     current = _home_state()
-    entries = list(LEDGER.entries())
+    entries = list(_s().ledger.entries())
     try:
-        LEDGER.verify()
+        _s().ledger.verify()
         intact = True
     except Exception:
         intact = False
@@ -2224,7 +2376,7 @@ def home() -> dict:
     if current.state == "paid" and current.grant_id:
         # From the grant's own snapshot: the basket that was paid for, which is
         # what a receipt is about.
-        grant = GRANTS.get(current.grant_id)
+        grant = _s().grants.get(current.grant_id)
         if grant:
             decision = {
                 "verdict": Verdict.ALLOW.value,
@@ -2238,10 +2390,10 @@ def home() -> dict:
         # The same lines the thread renders, so a basket looks like itself
         # wherever it appears — and so an escalation can show *which* two items
         # rather than only counting them.
-        cart = MARKETPLACE.fetch_cart(decision["cart_id"])
+        cart = _s().marketplace.fetch_cart(decision["cart_id"])
         decision = {
             **decision,
-            "items": _cart_lines(cart, POLICIES.get(decision.get("mandate_id"))),
+            "items": _cart_lines(cart, _s().policies.get(decision.get("mandate_id"))),
         }
 
     return {
@@ -2255,7 +2407,7 @@ def home() -> dict:
         "decision": decision,
         "grant_id": current.grant_id,
         "list_id": current.list_id,
-        "lists": [_list_rows(s) for s in LISTS.values()],
+        "lists": [_list_rows(s) for s in _s().lists.values()],
         "chain_intact": intact,
         "recent": [
             {
@@ -2293,19 +2445,19 @@ def mark_seen(body: Seen) -> dict:
     """
     known = {
         entry.payload.get("idempotency_key")
-        for entry in LEDGER.entries()
+        for entry in _s().ledger.entries()
         if entry.payload.get("verdict") or entry.payload.get("event") == "HALTED"
     }
     # A HALTED event carries no key of its own; `_ledger_view` derives one.
     known |= {
         f"halt_{entry.payload.get('cart_id')}"
-        for entry in LEDGER.entries()
+        for entry in _s().ledger.entries()
         if entry.payload.get("event") == "HALTED"
     }
     if body.idempotency_key not in known:
         raise HTTPException(404, "there is no such decision to dismiss")
 
-    LEDGER.append({"event": "SEEN", "idempotency_key": body.idempotency_key})
+    _s().ledger.append({"event": "SEEN", "idempotency_key": body.idempotency_key})
     return {"seen": body.idempotency_key, "state": _home_state().state}
 
 
@@ -2330,14 +2482,14 @@ def run_due_lists(now: datetime | None = None) -> list[dict]:
     """Propose every list that is due. Returns what the engine made of each."""
     now = now or datetime.now(UTC)
     out: list[dict] = []
-    for list_id, shopping in list(LISTS.items()):
+    for list_id, shopping in list(_s().lists.items()):
         if not shopping.due(now):
             continue
         try:
             # The rule's shop, not a constant. A scheduler that always went to
             # Instamart under a rule naming anywhere else built a cart the
             # engine was bound to refuse, every tick, forever.
-            cart = MARKETPLACE.create_cart(list(shopping.item_names), merchant=rule_merchant())
+            cart = _s().marketplace.create_cart(list(shopping.item_names), merchant=rule_merchant())
         except (UnknownMerchant, UnknownItem) as exc:
             out.append({"list_id": list_id, "error": str(exc.args[0])})
             continue
@@ -2350,9 +2502,9 @@ def run_due_lists(now: datetime | None = None) -> list[dict]:
 
         decision = decide(
             Proposal("mdt_demo", cart.cart_id, cart.total_paise),
-            policies=POLICIES,
-            adapter=MARKETPLACE,
-            ledger=LEDGER,
+            policies=_s().policies,
+            adapter=_s().marketplace,
+            ledger=_s().ledger,
         )
         rendered = _rendered(
             decision, claimed_total_paise=cart.total_paise, cart_items=len(cart.items)
@@ -2369,7 +2521,7 @@ def run_due_lists(now: datetime | None = None) -> list[dict]:
         # if that is ever more than a nuisance — the money side is unaffected,
         # since no order is created either way.
         if not rendered.get("rail_error"):
-            LISTS[list_id] = shopping.ran(now)
+            _s().lists[list_id] = shopping.ran(now)
             # `last_run_at` is what keeps a due list from re-proposing on the
             # next tick. Unsaved, a restart made every list due again at once.
             save_lists()

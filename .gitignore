@@ -18,6 +18,8 @@ delivery.json
 lists.json
 .engine.lock
 *.jsonl.lock
+# Public-demo visitor sessions — disposable, one directory per visitor.
+sessions/
 
 # Demo recording state — a scratch chain, never the real ledger.
 demo-state/
