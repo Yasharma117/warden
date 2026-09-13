@@ -16,7 +16,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 import time
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 BASE_URL = os.environ.get("BM_LLM_BASE_URL", "https://integrate.api.nvidia.com/v1")
@@ -44,6 +48,101 @@ def default_client() -> Any:
         timeout=30.0,
     )
 
+
+class ModelUnavailable(RuntimeError):
+    """The model is off the table for now: a ceiling, the kill switch, or the
+    provider itself refusing. Callers degrade on this — the compiler to its
+    offline parser, Layer 2 to a recorded skip, the agent to the offline agent.
+    Nobody should see it as an error page."""
+
+
+class ModelBudget:
+    """Every model call, counted against a per-minute and a per-day ceiling.
+
+    Unset means unlimited, deliberately. One agent turn can be sixteen calls,
+    so a ceiling sized for a public deploy would push a single operator into
+    the offline agent after one busy turn. The public deploy refuses to start
+    without both set (`web.check_public_config`), which is where a ceiling is
+    the difference between a demo and somebody else's bill.
+
+    NVIDIA publishes no quota for the hosted endpoints — its own moderators say
+    limits depend "on model, use-case and the amount of current overall
+    traffic". So these are set from what the account actually allows, at about
+    half, and a 429 from the provider trips the budget whatever they say.
+
+    ponytail: one process. The counters are in memory, which is exact for the
+    single worker the deploy is pinned to and wrong for two.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_minute: int | None,
+        per_day: int | None,
+        kill_switch: Path | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.per_minute, self.per_day = per_minute, per_day
+        self.kill_switch, self._clock = kill_switch, clock
+        self._minute: deque[float] = deque()
+        self._day, self._today = 0, -1
+        self._tripped_until, self._tripped_why = 0.0, ""
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_env(cls) -> ModelBudget:
+        def limit(name: str) -> int | None:
+            raw = os.environ.get(name, "").strip()
+            return int(raw) if raw else None
+
+        return cls(
+            per_minute=limit("BM_MODEL_CALLS_PER_MINUTE"),
+            per_day=limit("BM_MODEL_CALLS_PER_DAY"),
+            kill_switch=Path(os.environ.get("BM_KILL_SWITCH", "offline.flag")),
+        )
+
+    @property
+    def limited(self) -> bool:
+        return self.per_minute is not None and self.per_day is not None
+
+    def unavailable(self) -> str | None:
+        """Why the model cannot be called right now, or `None` if it can."""
+        with self._lock:
+            return self._refusal(self._clock())
+
+    def spend(self) -> None:
+        """Count one call, or raise `ModelUnavailable` instead of making it."""
+        with self._lock:
+            now = self._clock()
+            why = self._refusal(now)
+            if why:
+                raise ModelUnavailable(why)
+            self._minute.append(now)
+            self._day += 1
+
+    def trip(self, seconds: float, why: str) -> None:
+        """Stop every call for a while — the provider has said no."""
+        with self._lock:
+            self._tripped_until, self._tripped_why = self._clock() + seconds, why
+
+    def _refusal(self, now: float) -> str | None:
+        if self.kill_switch is not None and self.kill_switch.exists():
+            return "the operator has switched the live model off"
+        if now < self._tripped_until:
+            return self._tripped_why
+        while self._minute and now - self._minute[0] >= 60:
+            self._minute.popleft()
+        today = int(now // 86_400)
+        if today != self._today:
+            self._today, self._day = today, 0
+        if self.per_minute is not None and len(self._minute) >= self.per_minute:
+            return "the live model is busy this minute"
+        if self.per_day is not None and self._day >= self.per_day:
+            return "the live model has used today's allowance"
+        return None
+
+
+BUDGET = ModelBudget.from_env()
 
 #: How many times to re-send a request NIM dropped, and how long to wait first.
 RETRY_STATUSES = frozenset({404, 503})
@@ -75,10 +174,17 @@ def call_model(client: Any, **kwargs: Any) -> Any:
     """
     last: Exception | None = None
     for attempt in range(MAX_ATTEMPTS):
+        # Every attempt is a real request against the quota, retries included.
+        BUDGET.spend()
         try:
             return client.chat.completions.create(**kwargs)
         except Exception as exc:  # noqa: BLE001 — re-raised below if not transient
             status = getattr(exc, "status_code", None)
+            if status == 429:
+                # The provider's own ceiling, whatever ours says. A minute off
+                # for everyone beats every visitor's turn failing one by one.
+                BUDGET.trip(60, "the model provider is rate-limiting this account")
+                raise ModelUnavailable("the model provider is rate-limiting this account") from exc
             if status not in RETRY_STATUSES or attempt == MAX_ATTEMPTS - 1:
                 raise
             last = exc

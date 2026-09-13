@@ -33,9 +33,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from . import llm
 from .agent import ADVERSARIAL_SYSTEM, BuyerAgent
 from .basket import ListKind, ShoppingList, seed_addresses, seed_lists
 from .categories import FEES, KNOWN, with_fees
@@ -45,7 +46,10 @@ from .commerce import offer_parts as _offer_parts
 from .compiler import GrantRefused, compile_mandate, grant_for_cart
 from .engine import MandateStatus, Policy, Proposal, Verdict, decide
 from .ledger import ChainBroken, Ledger
+from .llm import ModelUnavailable
 from .merchant import MERCHANT_NAME, Marketplace, UnknownItem, UnknownMerchant
+from .offline_agent import LABEL as OFFLINE_LABEL
+from .offline_agent import OfflineAgent
 from .razorpay_gateway import (
     MIN_AMOUNT_PAISE,
     GatewayAuthError,
@@ -69,6 +73,13 @@ PUBLIC = os.environ.get("BM_PUBLIC") == "1"
 #: Off by default — see `_settle`.
 PUBLIC_RAIL = os.environ.get("BM_PUBLIC_RAIL") == "1"
 SESSION_COOKIE = "warden_session"
+#: Free-text turns a visitor gets with the live model before the offline agent
+#: takes over. Enough to explore and not enough to farm — and a visitor who farms
+#: by resetting meets the global ceiling in `llm.BUDGET`, which is the backstop.
+AGENT_TURNS_PER_SESSION = int(os.environ.get("BM_AGENT_TURNS", "10"))
+#: Decisions one visitor's chain may hold. Every decision scans its chain, so a
+#: looped preset would otherwise grow its own cost without bound.
+SESSION_DECISION_LIMIT = int(os.environ.get("BM_SESSION_DECISIONS", "300"))
 _VISITOR: ContextVar[Session | None] = ContextVar("warden_visitor", default=None)
 
 
@@ -137,6 +148,18 @@ async def _visitor_session(request: Request, call_next):
     if not PUBLIC:
         return await call_next(request)
     session = SESSIONS.get(request.cookies.get(SESSION_COOKIE))
+    if (
+        request.method == "POST"
+        and request.url.path != "/api/session/reset"
+        and sum(1 for _ in session.ledger.entries()) >= SESSION_DECISION_LIMIT
+    ):
+        return JSONResponse(
+            {
+                "detail": f"this visit's chain holds {SESSION_DECISION_LIMIT} decisions — "
+                "reset to start a fresh one"
+            },
+            status_code=429,
+        )
     token = _VISITOR.set(session)
     try:
         response = await call_next(request)
@@ -166,6 +189,8 @@ def session_info() -> dict:
         "visitor": visitor.session_id[:6],
         "expires_in_s": int(SESSIONS.expires_in(visitor)),
         "agent_turns_used": visitor.agent_turns,
+        "agent_turns_limit": AGENT_TURNS_PER_SESSION,
+        "offline_reason": _offline_reason(),
     }
 
 
@@ -439,6 +464,13 @@ def check_public_config() -> None:
     the mock and refuses to start otherwise."""
     if PUBLIC and is_live():
         raise RuntimeError("BM_PUBLIC=1 runs on the mock merchant only; set BM_COMMERCE=mock")
+    if PUBLIC and not llm.BUDGET.limited:
+        # A public endpoint calling a paid API with no ceiling is somebody
+        # else's bill waiting to happen. Refuse to start rather than hope.
+        raise RuntimeError(
+            "BM_PUBLIC=1 needs BM_MODEL_CALLS_PER_MINUTE and BM_MODEL_CALLS_PER_DAY set — "
+            "about half of what the provider account actually allows"
+        )
 
 
 check_public_config()
@@ -1280,6 +1312,17 @@ class Instruction(BaseModel):
     )
 
 
+def _offline_reason() -> str | None:
+    """Why this turn cannot use the live model, or `None` if it can."""
+    why = llm.BUDGET.unavailable()
+    if why:
+        return why
+    visitor = _VISITOR.get()
+    if visitor is not None and visitor.agent_turns >= AGENT_TURNS_PER_SESSION:
+        return f"this visit's {AGENT_TURNS_PER_SESSION} live turns are used"
+    return None
+
+
 @app.post("/api/agent")
 def run_agent(body: Instruction) -> dict:
     """Hand an instruction to the buyer agent and report what it did.
@@ -1288,28 +1331,64 @@ def run_agent(body: Instruction) -> dict:
     policy it is governed by, so `adversarial` changes only what the agent tries
     — never what the engine permits.
     """
-    try:
-        # Constructed inside the try: building one opens the model client, and a
-        # missing provider key raised out of here as a bare 500 with no reason.
-        agent = BuyerAgent(
+    why = _offline_reason()
+    run = None
+    if why is None:
+        visitor = _VISITOR.get()
+        if visitor is not None:
+            # Counted when the turn starts: a turn the ceiling interrupts
+            # still spent the model calls it made.
+            visitor.agent_turns += 1
+        try:
+            # Constructed inside the try: building one opens the model client, and a
+            # missing provider key raised out of here as a bare 500 with no reason.
+            agent = BuyerAgent(
+                marketplace=_s().marketplace,
+                shopping_list=_s().lists.get("usual"),
+                policies=_s().policies,
+                ledger=_s().ledger,
+                mandate_id="mdt_demo",
+                delivery_address=_s().delivery_id,
+                system=ADVERSARIAL_SYSTEM if body.adversarial else None,
+            )
+            run = agent.run(
+                body.text,
+                history=[{"from": t.from_, "text": t.text} for t in body.history],
+            )
+        except ModelUnavailable as exc:
+            # The ceiling tripped mid-turn. Whatever the live agent already
+            # proposed is on the chain, as it should be; the offline agent
+            # answers the rest.
+            why = str(exc)
+        except SHOP_DOWN as exc:
+            # The shop, not the model. Told apart because the answers differ: one
+            # wants a retry, the other wants a new token.
+            raise shop_down(exc) from exc
+        except Exception as exc:  # a model outage is a 502, not a silent approval
+            raise HTTPException(502, f"the agent could not run: {exc}") from exc
+
+    if run is None and body.adversarial:
+        # Never faked. A compromised agent is a model being talked into lying,
+        # and a name-matcher standing in for it would be a different claim.
+        return {
+            "said": f"[{OFFLINE_LABEL} — {why}] The compromised agent needs the live model. "
+            "The lying-agent scenario runs without it.",
+            "steps": [],
+            "draft": None,
+            "decision": None,
+            "agent": "offline",
+            "offline_reason": why,
+        }
+    if run is None:
+        run = OfflineAgent(
             marketplace=_s().marketplace,
-            shopping_list=_s().lists.get("usual"),
             policies=_s().policies,
             ledger=_s().ledger,
             mandate_id="mdt_demo",
             delivery_address=_s().delivery_id,
-            system=ADVERSARIAL_SYSTEM if body.adversarial else None,
-        )
-        run = agent.run(
-            body.text,
-            history=[{"from": t.from_, "text": t.text} for t in body.history],
-        )
-    except SHOP_DOWN as exc:
-        # The shop, not the model. Told apart because the answers differ: one
-        # wants a retry, the other wants a new token.
-        raise shop_down(exc) from exc
-    except Exception as exc:  # a model outage is a 502, not a silent approval
-        raise HTTPException(502, f"the agent could not run: {exc}") from exc
+            why=why,
+            shopping_list=_s().lists.get("usual"),
+        ).run(body.text)
 
     # Annotate what the agent found *on the way out*, never in the tool result.
     # `in_policy` is the policy's judgement, and the agent is not allowed to
@@ -1358,6 +1437,8 @@ def run_agent(body: Instruction) -> dict:
             if run.decision
             else None
         ),
+        "agent": "live" if why is None else "offline",
+        "offline_reason": why,
     }
 
 
