@@ -3,6 +3,8 @@
 One always-on container, one worker, one persistent volume. None of the three is
 a preference.
 
+**Live at https://warden-b8qc.onrender.com**, on Render, since 15 September 2026.
+
 [← back to the README](../README.md)
 
 ---
