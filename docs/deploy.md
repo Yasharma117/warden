@@ -35,8 +35,8 @@ change — check again before relying on this.
 | | Stays running | Refuses a second instance with storage | Notes |
 |---|---|---|---|
 | **Railway** | Sleeping applies only when *Serverless* is enabled on a service | Yes — *"Replicas cannot be used with volumes"* | Hobby is $5/month with $5 of usage included, metered per second; volumes up to 5 GB on Hobby; brief downtime on each redeploy with a volume |
-| **Render** | Only *Free* instances spin down, and Free cannot have a disk | Yes — *"You can't scale a service to multiple instances if it has a disk attached"* | Disks need a paid instance; no zero-downtime deploys with a disk; pricing not verified here |
-| **Fly.io** | Yes, with `auto_stop_machines = "off"` | **No** — each new Machine gets its own volume | `fly scale count 2` would create two ledgers. Workable only with the discipline never to scale |
+| **Render** | Only *Free* instances spin down, and Free cannot have a disk | Yes — *"You can't scale a service to multiple instances if it has a disk attached"* | Starter is about $7/month (0.5 vCPU, 512 MB) plus $0.25/GB/month of disk — prices from secondary sources on 15 Sep 2026, because Render's own pricing page does not render for fetching. No zero-downtime deploys with a disk |
+| **Fly.io** | Yes, with `auto_stop_machines = "off"` | **No** — each new Machine gets its own volume | Cheapest: about $2.02/month for 256 MB, $3.32 for 512 MB, volumes $0.15/GB/month (Fly's own pricing page, 15 Sep 2026). `fly scale count 2` would create two ledgers. Workable only with the discipline never to scale |
 
 **Railway** is the recommendation: the platform itself enforces the constraint
 the flock depends on, so nobody can scale the demo into the bug by accident.
@@ -60,7 +60,16 @@ set in config as code, so two steps are in the dashboard.
 2. **Add a volume mounted at `/data`.** Everything visitors write lives there.
 3. **Leave Serverless off.** Confirm it in the service settings.
 4. Set the environment variables below.
-5. Deploy, then open `/health`.
+5. **Settings → Networking → Generate Domain.** Railway does not give a service a
+   public URL on its own; without this it stays *Unexposed* and nothing outside
+   the project can reach it.
+6. Deploy, then open `/health`.
+
+**If the first deploy crashes, read the logs before blaming the platform.** The
+container exits 1 on purpose when `BM_MODEL_CALLS_PER_MINUTE` and
+`BM_MODEL_CALLS_PER_DAY` are missing — a public endpoint calling a paid API with
+no ceiling is somebody else's bill. The log ends with the `RuntimeError` naming
+both variables.
 
 | Variable | Set to | Why |
 |---|---|---|
@@ -84,6 +93,24 @@ overall traffic"*. So the numbers come from the account itself. Whatever they ar
 a `429` from the provider trips the budget for a minute, and every visitor gets
 the offline agent rather than an error.
 
+## Render, step by step
+
+`render.yaml` is a blueprint: it sets the Dockerfile build, the health check, the
+disk at `/data`, one instance, and which variables to ask for.
+
+1. **New → Blueprint**, point it at this repository. Render reads `render.yaml`.
+2. It prompts for `NVIDIA_API_KEY`, `BM_MODEL_CALLS_PER_MINUTE` and
+   `BM_MODEL_CALLS_PER_DAY`. Nothing deploys without them, by design.
+3. **Choose a paid instance type.** The blueprint leaves `plan` unset because
+   Render has renamed its instance types before and a wrong literal fails the
+   whole blueprint. Free cannot hold a disk and spins down after 15 minutes, so
+   it is not an option here.
+4. Render gives the service an `onrender.com` URL automatically.
+
+Redeploys briefly take the service down, because a disk rules out Render's
+zero-downtime deploys. For a demo that is a few seconds; for anything else it
+would need saying out loud.
+
 ## Running it
 
 **Kill switch.** From a shell on the service, `touch /data/offline.flag`. From the
@@ -91,8 +118,16 @@ next request on, nothing calls the model: free text is answered by the offline
 agent, and the badge says the operator switched the live model off. Delete the
 file to restore it. No redeploy, no restart.
 
-**Uptime.** Point an external monitor at `/health` and alert on anything other
-than `200`. It proposes a real basket through `decide()` into a throwaway ledger
+**Uptime.** UptimeRobot's free plan is enough: 50 monitors, a 5-minute interval,
+keyword monitoring, and email alerts — Slack needs a paid plan (checked
+15 Sep 2026). Two monitors:
+
+- `/health`, keyword `"status": "ok"`, alert when it is **absent** — that covers
+  a 503, a timeout, and a body that quietly stops saying ok.
+- optionally `/health`, keyword `"degraded": true`, alert when it is **present** —
+  a quieter signal that only the model is down.
+
+Alert on anything other than `200`. It proposes a real basket through `decide()` into a throwaway ledger
 on the volume, so a read-only or full disk fails it before it fails a visitor. A
 model that is off or rate-limited is `200` with `"degraded": true` — worth a
 second, quieter alert. Health never probes the model, because an uptime check

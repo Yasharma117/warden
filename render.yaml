@@ -1,0 +1,41 @@
+# Render blueprint for the public demo.
+#
+# One instance, one disk, one worker. Render enforces the first of those: a
+# service with a disk attached cannot be scaled to two, which is the same
+# guarantee the ledger's cross-process lock depends on. docs/deploy.md has the
+# reasoning.
+#
+# `plan` is deliberately not set here: Render has renamed its instance types
+# before, and a wrong literal fails the blueprint. Pick any *paid* instance in
+# the dashboard after creating the service — Free instances cannot hold a disk
+# and spin down after 15 minutes of inactivity, which disqualifies them.
+services:
+  - name: warden
+    type: web
+    runtime: docker
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    # The visitor registry and the model budget live in memory. Two instances
+    # would each keep their own, and two disks would each keep their own chain.
+    numInstances: 1
+    disk:
+      name: warden-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      # Asked for at deploy time rather than stored in the repo.
+      - key: NVIDIA_API_KEY
+        sync: false
+      # Both required: public mode refuses to start without them. Set each to
+      # about half of what the NVIDIA account actually allows.
+      - key: BM_MODEL_CALLS_PER_MINUTE
+        sync: false
+      - key: BM_MODEL_CALLS_PER_DAY
+        sync: false
+      # Render's own proxy sits in front of the app and appends the visitor's
+      # address to X-Forwarded-For. One hop, same as Railway's edge.
+      - key: BM_TRUSTED_PROXY_HOPS
+        value: "1"
