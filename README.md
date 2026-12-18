@@ -4,12 +4,12 @@
 
 The agent proposes. It cannot authorize itself.
 
-**Try it:** https://warden-b8qc.onrender.com — the engine, live, with nothing to install.
-Eleven things to try in one click, each a link of its own:
-[the lying agent](https://warden-b8qc.onrender.com/?scenario=deny),
-[probing](https://warden-b8qc.onrender.com/?scenario=probing),
-[a basket swapped under an approval](https://warden-b8qc.onrender.com/?scenario=basket-swap).
-No payment rail is called on that page, and it says so beside every verdict.
+**Try it:** https://warden-rust.vercel.app — the engine, unmodified, running in your browser, with nothing to install.
+Sixteen flows, each a link of its own:
+[the lying agent](https://warden-rust.vercel.app/#lie),
+[probing](https://warden-rust.vercel.app/#probing),
+[a basket swapped under an approval](https://warden-rust.vercel.app/#swap).
+No payment rail is called on that page, and it says so. The web build is in [`web/`](web/).
 
 **Demo video:** https://cap.so/s/js1hn1mfjsrptfb
 
@@ -318,7 +318,7 @@ With no key set the compiler still works — it prints the same card marked
 ### The public demo
 
 `BM_PUBLIC=1` turns the engine into something a stranger can use from a URL
-without dirtying it for the next one — it is what runs at https://warden-b8qc.onrender.com. Every visitor gets their own rule, chain,
+without dirtying it for the next one — it is what ran on Render as the first public demo. Every visitor gets their own rule, chain,
 lists and grants, forgotten after an hour idle, with a visible reset. Eleven
 scenarios — each verdict, the lying agent walking its claim down, probing,
 catalog injection, a basket swapped under an approval, a stranger's address, the
@@ -341,6 +341,9 @@ ALLOW, and links the payment that was real — and returns `404` for every route
 would move real money or spend a paid voice API. What it takes to deploy it —
 and why it has to be one container with one volume — is in
 [docs/deploy.md](docs/deploy.md).
+
+The public demo now runs in the browser instead, with the engine unmodified
+inside Pyodide: [`web/`](web/), live at https://warden-rust.vercel.app.
 
 ## Honest seams
 
@@ -427,7 +430,7 @@ before, unchanged.
 
 | If you want | Read |
 |---|---|
-| to try it rather than read about it | [the live demo](https://warden-b8qc.onrender.com) |
+| to try it rather than read about it | [the live demo](https://warden-rust.vercel.app) |
 | the other two diagrams, the merchant seam, the mock | [Architecture](docs/architecture.md) |
 | verdicts, all fifteen reason codes, probe detection, the ledger | [The engine](docs/engine.md) |
 | what the agent can and cannot do, plain language becoming authority | [The agent](docs/agent.md) |
