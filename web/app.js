@@ -194,7 +194,7 @@ function decision(m) {
     ${d.reasons.length ? `<div class="why">${d.reasons.map(r => `<div><b>${esc(r.title)}</b>${esc(r.detail)}</div>`).join('')}</div>` : ''}</div>
     ${d.items.length ? `<details class="rule" id="c${m.id}"${flags || d.items.length < 5 ? ' open' : ''}><summary class="act" style="list-style:none;cursor:pointer;font-size:14px">${flags ? `${flags} of ${many(d.items.length, 'item')} flagged` : many(d.items.length, 'item')}${icon('down')}</summary><div class="rows">${rows(d.items, d)}</div></details>` : ''}
     <div class="rule pad"><p class="kv"><span>Outcome</span><b class="tint">${d.verdict === 'ALLOW' ? 'Authorised. No payment is connected here' : 'Nothing was charged'}</b></p></div>
-    ${askable ? `<div class="rule pad"><p class="s14 mute">Out of scope is not the same as refused. Approve it and this one basket goes through, once, at this price.</p><button class="pill" data-do="grant" data-id="${m.id}">${icon('shield')}Approve just this basket, ${rupees(d.real_total_paise)}</button>${m.err ? `<p class="err">${esc(m.err)}</p>` : ''}</div>` : ''}</div>
+    ${askable ? `<div class="rule pad"><p class="s14 mute">Outside your rule is not the same as refused. Approve it and this one basket goes through, once, at this price.</p><button class="pill" data-do="grant" data-id="${m.id}">${icon('shield')}Approve just this basket, ${rupees(d.real_total_paise)}</button>${m.err ? `<p class="err">${esc(m.err)}</p>` : ''}</div>` : ''}</div>
 `;
 }
 function grantCard(g) {
