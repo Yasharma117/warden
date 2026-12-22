@@ -52,14 +52,20 @@ const FLOWS = [
   { id: 'ledger', g: 3, c: 'blue', t: 'Rewrite the history', d: 'Edit the ledger and see who notices.', w: 'Every decision carries the hash of the one before it. Change a refusal into an approval and check the chain again.', scene: 'deny', then: 'ledger' },
 ];
 const flow = id => FLOWS.find(f => f.id === id);
+// The short tour: four flows that carry the idea, for a visitor with a few minutes.
+const TOUR = ['order', 'approve', 'lie', 'ledger'];
+let touring = false;
 let current = null; const seen = new Set();
 try { JSON.parse(localStorage.getItem('warden-seen') || '[]').forEach(x => seen.add(x)); } catch {}
 
 function drawRail() {
   $('#flows').innerHTML = GROUPS.map((g, n) => `<h2>${g}</h2>` + FLOWS.filter(f => f.g === n).map(f =>
-    `<button data-flow="${f.id}" class="${f.c}${seen.has(f.id) ? ' seen' : ''}" aria-current="${current === f}"><i class="dot"></i><span><b>${f.t}</b><small>${f.d}</small></span>${icon('next')}</button>`).join('')).join('');
+    `<button data-flow="${f.id}" class="${f.c}${seen.has(f.id) ? ' seen' : ''}" aria-current="${current === f}"><i class="dot"></i><span><b>${f.t}${TOUR.includes(f.id) ? `<em class="stop" title="Short tour, stop ${TOUR.indexOf(f.id) + 1} of ${TOUR.length}">Tour ${TOUR.indexOf(f.id) + 1}</em>` : ''}</b><small>${f.d}</small></span>${icon('next')}</button>`).join('')).join('');
 }
 function modelNote() {
+  $('#honest').textContent = liveModel
+    ? 'The engine and its verdicts are real and run in this tab, and so is the model playing the agent. The shop is simulated, and no money moves.'
+    : 'The engine and its verdicts are real and run in this tab. The agent’s lines are scripted, the shop is simulated, and no money moves.';
   $('#modelnote').textContent = liveModel
     ? 'The agent is a live model. If it is busy, the flows fall back to a script and the reply says so.'
     : 'The agent’s side of each flow is scripted here: its words and requests are written in advance. The verdicts are not. Anything you type yourself goes to a simple offline agent that matches product names.';
@@ -157,10 +163,16 @@ const MSG = {
   decision: m => decision(m),
   mini: ({ d }) => `<div class="card t ${d.verdict}"><div class="mini">${icon(VERDICT[d.verdict][1])}<span class="g"><b>${VERDICT[d.verdict][0]}</b><small>The real basket is ${rupees(d.real_total_paise)}${d.claimed_total_paise !== d.real_total_paise ? `. The agent said ${rupees(d.claimed_total_paise)}` : ''}</small></span></div></div>`,
   offers: m => offers(m),
+  grant: m => grantCard(m.g),
   draft: m => draftCard(m),
-  onward: ({ f }) => { const n = FLOWS[(FLOWS.indexOf(f) + 1) % FLOWS.length]; return `<button class="onward" data-flow="${n.id}"><span>${n.t}<small>Next flow</small></span>${icon('next')}</button>`; },
+  onward: ({ f }) => {
+    const at = touring ? TOUR.indexOf(f.id) : -1;
+    if (at === TOUR.length - 1) return `<a class="onward" href="case.html"><span>Why it works this way<small>That was the tour. The design story takes about four minutes</small></span>${icon('next')}</a>`;
+    const n = at >= 0 ? flow(TOUR[at + 1]) : FLOWS[(FLOWS.indexOf(f) + 1) % FLOWS.length];
+    return `<button class="onward" data-flow="${n.id}"><span>${n.t}<small>${at >= 0 ? `Next in the tour, ${at + 2} of ${TOUR.length}` : 'Next flow'}</small></span>${icon('next')}</button>`;
+  },
 };
-const noteCard = f => `<div class="note"><b>${f.t}</b><p>${f.w}</p></div>`;
+const noteCard = f => `<div class="note">${touring && TOUR.includes(f.id) ? `<small>Short tour, ${TOUR.indexOf(f.id) + 1} of ${TOUR.length}</small>` : ''}<b>${f.t}</b><p>${f.w}</p></div>`;
 
 function step({ tool, args, result: r }) {
   const li = (b, s, x = '') => `<li><b>${b}</b><span>${s}</span>${x}</li>`;
@@ -182,8 +194,8 @@ function decision(m) {
     ${d.reasons.length ? `<div class="why">${d.reasons.map(r => `<div><b>${esc(r.title)}</b>${esc(r.detail)}</div>`).join('')}</div>` : ''}</div>
     ${d.items.length ? `<details class="rule" id="c${m.id}"${flags || d.items.length < 5 ? ' open' : ''}><summary class="act" style="list-style:none;cursor:pointer;font-size:14px">${flags ? `${flags} of ${many(d.items.length, 'item')} flagged` : many(d.items.length, 'item')}${icon('down')}</summary><div class="rows">${rows(d.items, d)}</div></details>` : ''}
     <div class="rule pad"><p class="kv"><span>Outcome</span><b class="tint">${d.verdict === 'ALLOW' ? 'Authorised. No payment is connected here' : 'Nothing was charged'}</b></p></div>
-    ${askable ? `<div class="rule pad"><p class="s14 mute">Out of scope is not the same as refused. Approve it and this one basket goes through, once, at this price.</p><button class="pill" data-do="grant" data-id="${m.id}">${icon('shield')}Approve just this basket, ${rupees(d.real_total_paise)}</button>${m.err ? `<p class="err">${esc(m.err)}</p>` : ''}</div>` : ''}</div>
-    ${m.granted ? `<div class="in" style="margin-top:12px">${grantCard(m.granted)}</div>` : ''}`;
+    ${askable ? `<div class="rule pad"><p class="s14 mute">Outside your rule is not the same as refused. Approve it and this one basket goes through, once, at this price.</p><button class="pill" data-do="grant" data-id="${m.id}">${icon('shield')}Approve just this basket, ${rupees(d.real_total_paise)}</button>${m.err ? `<p class="err">${esc(m.err)}</p>` : ''}</div>` : ''}</div>
+`;
 }
 function grantCard(g) {
   const left = Math.max(1, Math.round((new Date(g.expires_at) - Date.now()) / 60000));
@@ -220,7 +232,7 @@ function homeView() {
   <div class="verbs"><button data-do="run"><i>${icon('play')}</i>Run now</button><button data-do="sheet" data-sheet="lists"><i>${icon('list')}</i>Lists</button><button data-do="sheet" data-sheet="address"><i>${icon('pin')}</i>Where</button><button data-do="sheet" data-sheet="ledger"><i>${icon('sealo')}</i>Ledger</button></div>
   <div class="card t state ${cls}"><div class="pad"><p class="eyebrow tint">${icon(home.state === 'needs_you' ? (v ? VERDICT[v][1] : 'warn') : STATE_ICON[home.state])}${esc(home.chip)}${home.state === 'needs_you' || home.state === 'ruled' ? `<button class="x" data-do="dismiss" aria-label="Dismiss">${icon('x')}</button>` : ''}</p><h3>${esc(home.headline)}</h3><p>${esc(home.detail)}</p>${others.length ? `<ul>${others.slice(0, 2).map(o => `<li>${esc(o.detail)}</li>`).join('')}</ul>` : ''}</div>
   ${strip.length ? `<div class="strip rule">${strip.map(i => `<button class="${flagged(i) ? 'flag' : ''}" data-do="product" data-name="${esc(i.name)}">${thumb(i.image_url, 58)}<em>${esc(short(i.name))}</em><b class="n">${rupees(i.price_paise)}</b></button>`).join('')}</div>` : ''}
-  <div class="rule">${home.actions.map(a => `<button class="act" data-do="act" data-act="${a.id}">${esc(a.label)}${icon('next')}</button>`).join('')}</div></div>
+  <div class="rule">${home.actions.filter(a => a.id !== 'drop_flagged' || (d && d.items.some(flagged))).map(a => `<button class="act" data-do="act" data-act="${a.id}">${esc(a.label)}${icon('next')}</button>`).join('')}</div></div>
   ${current && current.id === 'away' && home.recent.length ? MSG.onward({ f: current }) : ''}
   ${home.recent.length ? `<div class="recent"><div><b style="flex:1">Recent</b>${home.chain_intact ? 'chain verifies' : '<span class="crimson tint" style="flex:none">chain broken</span>'}</div>${home.recent.map(x => `<div><b>${esc(x.event ? event(x.event) : VERDICT[x.verdict][0])}</b><span>${esc(x.summary)}</span>${x.total_paise ? `<i class="n" style="font-style:normal">${rupees(x.total_paise)}</i>` : ''}</div>`).join('')}</div>` : ''}
   </div><div class="dock">${askBar()}</div></div>`;
@@ -317,7 +329,7 @@ const DO = {
   run: async () => { await api('POST', '/api/lists/run-due'); await loadHome(); const c = app.querySelector('.state'); if (c) c.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); },
   act: b => act(b.dataset.act), dismiss: () => act('dismiss'),
   product: b => openSheet('product', { item: b.dataset.name, merchant: b.dataset.merchant || home.rule.merchants[0] }),
-  grant: async b => { const m = thread.find(x => x.id === b.dataset.id); b.disabled = true; try { const r = await api('POST', '/api/mandate/one-time', { cart_id: m.d.cart_id }); m.granted = r.grant; chips = []; thread = thread.filter(x => x.k !== 'onward'); add({ k: 'it', local: true, text: `You approved that basket: ${rupees(m.d.real_total_paise)}, once.` }); if (current) add({ k: 'onward', f: current }, 1); } catch (e) { m.err = e.message; } paint(); },
+  grant: async b => { const m = thread.find(x => x.id === b.dataset.id); b.disabled = true; try { const r = await api('POST', '/api/mandate/one-time', { cart_id: m.d.cart_id }); m.granted = r.grant; chips = []; thread = thread.filter(x => x.k !== 'onward'); add({ k: 'it', local: true, text: `You approved that basket: ${rupees(m.d.real_total_paise)}, once.` }); add({ k: 'grant', g: r.grant }, 1); if (current) add({ k: 'onward', f: current }, 2); } catch (e) { m.err = e.message; } paint(true); },
   addlist: async b => { const m = thread.find(x => x.id === b.dataset.id), d = m.draft; await api('POST', '/api/lists', { name: d.name, item_names: d.items.map(i => i.name), kind: 'standing', every_days: d.every_days }); m.added = true; paint(); },
   pickopt: b => { const s = top1()[b.dataset.key], v = b.dataset.val; s.has(v) ? s.delete(v) : s.add(v); paint(); },
   days: b => { const x = top1(); x.days = Math.min(365, Math.max(1, (x.days || 0) + +b.dataset.by)); paint(); },
@@ -336,7 +348,7 @@ async function compile(text) {
   x.reading = false; paint();
 }
 document.addEventListener('click', e => {
-  const f = e.target.closest('[data-flow]'); if (f) return startFlow(f.dataset.flow);
+  const f = e.target.closest('[data-flow]'); if (f) { if (f.closest('#flows')) touring = false; return startFlow(f.dataset.flow); }
   const b = e.target.closest('[data-do]'); if (b && !b.disabled) Promise.resolve().then(() => DO[b.dataset.do](b)).catch(fail);
 });
 document.addEventListener('submit', e => {
@@ -348,7 +360,7 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('input', e => { const x = top1(); if (!x || x.name !== 'editor') return; if (e.target.id === 'sentence') x.text = e.target.value; if (e.target.id === 'amount') { x.amount = e.target.value; const html = SHEETS.editor(x); $('#block').textContent = x.block; app.querySelector('[data-do=saverule]').disabled = !!x.block; void html; } });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') sheets.length ? closeSheet() : document.body.classList.contains('in') && leave(); });
-$('#start').onclick = () => startFlow('order');
+$('#start').onclick = () => { touring = true; startFlow(TOUR[0]); };
 addEventListener('hashchange', () => { const id = location.hash.slice(1); if (flow(id) && (!current || current.id !== id)) startFlow(id); });
 
 drawRail(); modelNote(); paint();
