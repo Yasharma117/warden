@@ -1,9 +1,17 @@
-# Deploying the public demo
+# Deploying the engine as a server
 
 One always-on container, one worker, one persistent volume. None of the three is
 a preference.
 
-**Live at https://warden-b8qc.onrender.com**, on Render, since 15 September 2026.
+**The public demo no longer needs this.** Since 18 December 2026 it runs in the
+visitor's browser, with the engine unmodified inside Pyodide, as a static site on
+Vercel: https://warden-rust.vercel.app (source in [`web/`](../web/)). Nothing on
+that page calls a payment rail.
+
+This page is about the other way to run Warden: the engine as a server, which is
+what the iPhone app talks to. That build went live on Render
+(`warden-b8qc.onrender.com`) on 15 September 2026; whether it is still up is not
+checked here.
 
 [← back to the README](../README.md)
 

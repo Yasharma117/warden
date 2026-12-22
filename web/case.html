@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How Warden was designed</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="An agent that can spend your money needs a boundary it cannot argue with. The problem, the principle and the five decisions behind Warden.">
+<meta name="theme-color" content="#f7f7f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b1c1d" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="case.css">
+</head>
+<body>
+<article>
+  <nav class="top"><a href="/" class="brand"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 1.8 3.8 4.9v6.3c0 5 3.4 9.3 8.2 11 4.8-1.7 8.2-6 8.2-11V4.9L12 1.8Zm4.7 7.7-5.6 5.9a1 1 0 0 1-1.5 0l-2.5-2.7 1.5-1.4 1.8 2 4.8-5.2 1.5 1.4Z"/></svg>Warden</a><a href="/" class="try">Try the demo</a></nav>
+
+  <header>
+    <p class="kicker">Design story · about four minutes</p>
+    <h1>An agent that can spend your money needs a boundary it cannot argue with.</h1>
+    <p class="byline">Designed and built by <a href="https://8bityash.vercel.app" target="_blank" rel="noopener">Yash Sharma</a>: the interaction model, the native iPhone app, and the engine underneath it.</p>
+  </header>
+
+  <section>
+    <h2>The problem</h2>
+    <p>Warden began as a design brief for a finance agent: let it handle set-and-forget payments, on one condition. It can never move money without the person’s approval.</p>
+    <p>The two obvious answers both fail. Ask for approval on every payment and the agent saves nobody any effort. Trust the agent’s judgement and one bad proposal spends real money, whether it comes from a hallucination, a dishonest shop, or an instruction hidden in a product name.</p>
+    <p>A shopping basket is the most concrete place to show that tension, so Warden is a grocery agent. The grocery part is the example, not the product.</p>
+  </section>
+
+  <section class="principle">
+    <p class="kicker">The principle</p>
+    <p class="big">Authorisation should be a property of the system’s state, not the model’s reasoning.</p>
+    <p>The agent proposes. A separate engine, which the agent cannot reach or edit, decides. The person sets one rule; after that they only hear about what crosses it. A model is allowed to raise a concern, which sends a basket to the person. It is never allowed to approve one.</p>
+  </section>
+
+  <section>
+    <h2>Five decisions</h2>
+    <ol class="decisions">
+      <li>
+        <h3>The engine never takes the agent’s word</h3>
+        <p>The agent reports a basket and a total. The engine fetches the real basket from the shop and checks that instead. A lie is not argued with; it is simply never the number being checked.</p>
+        <p class="see">See it: <a href="/#lie">the agent lies about the total</a> · <a href="/#walk">it keeps lowering the number</a></p>
+      </li>
+      <li>
+        <h3>Four answers, not two</h3>
+        <p>Authorised, needs an answer, your call, refused. Most systems fold “outside the rule” into “no”. But earbuds in a grocery rule are not wrong, they are the person’s call. And an item the shop cannot classify gets a question, because a guess would be spending money on a hunch.</p>
+        <p class="see">See it: <a href="/#approve">something you never allowed</a> · <a href="/#clarify">something it can’t place</a></p>
+      </li>
+      <li>
+        <h3>Friction follows the autonomy you hand over, not the amount</h3>
+        <p>Approving one basket is quick, because it covers that basket, once, at that price, and then lapses. Changing the rule hands the agent more freedom for every future order, so it goes through the rule editor instead of a single tap.</p>
+        <p class="see">See it: <a href="/#swap">swap the approved basket</a></p>
+      </li>
+      <li>
+        <h3>Language fills the form. It does not set it.</h3>
+        <p>Saying the rule in a sentence fills in the controls. Anything you did not say stays blank until you choose it, and nothing runs until you save. The model never writes the policy.</p>
+        <p class="see">See it: <a href="/#rule">say the rule in a sentence</a></p>
+      </li>
+      <li>
+        <h3>Every decision is on a record anyone can check</h3>
+        <p>Each verdict carries every reason it tripped, not only the one that decided, and the hash of the entry before it. Change a refusal into an approval after the fact and the chain stops verifying.</p>
+        <p class="see">See it: <a href="/#ledger">rewrite the history</a></p>
+      </li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>The native app</h2>
+    <p>The web demo is a port. Warden itself is a SwiftUI app where typing and talking land in the same thread, and every verdict is a card you can read.</p>
+    <div class="shots">
+      <figure><img src="img/case/home.png" width="506" height="1100" alt="Home: the standing rule, two priced lists, and the next order on track" loading="lazy"><figcaption>The rule, and the next order on track</figcaption></figure>
+      <figure><img src="img/case/deny.png" width="506" height="1100" alt="A lying agent refused: it claimed ₹215 for a ₹15,215 cart, and the hidden smartwatch is flagged" loading="lazy"><figcaption>A lying agent, refused</figcaption></figure>
+      <figure><img src="img/case/escalate.png" width="506" height="1100" alt="An out-of-scope item escalated: the earbuds flagged and the decision left to you" loading="lazy"><figcaption>Out of scope, left to you</figcaption></figure>
+    </div>
+    <p class="see"><a href="https://cap.so/s/js1hn1mfjsrptfb" target="_blank" rel="noopener">Watch the iPhone app</a></p>
+  </section>
+
+  <section>
+    <h2>What is real, and what is not</h2>
+    <dl class="real">
+      <div><dt>Real here</dt><dd>The engine, unmodified, running in your browser tab. Every verdict and every ledger entry you see is computed live.</dd></div>
+      <div><dt>Scripted here</dt><dd>The agent’s lines in each flow. Anything you type goes to a simple offline agent that only matches product names.</dd></div>
+      <div><dt>Simulated</dt><dd>The shop and its prices. No payment is connected on this page.</dd></div>
+      <div><dt>In the full build</dt><dd>A live model plays the agent, and Razorpay’s test mode is the money leg. The payment and the grocery order are separate flows: the shop is a mock, and no goods change hands.</dd></div>
+      <div><dt>Tested</dt><dd>The latest build passes 544 automated tests. A generator throws 314 attack proposals across 10 classes at the engine, and none is authorised; a test fails the build if that ever changes.</dd></div>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Beyond groceries</h2>
+    <p>The same shape fits anywhere an agent acts on someone else’s authority: a policy the agent cannot edit, approvals that cover one thing once, and a record that shows when it has been tampered with.</p>
+    <p>Still open, and documented as open rather than implied: spend limits across a rolling window, and holding budget for two baskets that each fit the cap alone but not together.</p>
+  </section>
+
+  <footer>
+    <a href="/" class="cta">Try the demo</a>
+    <p class="links"><a href="https://github.com/Yasharma117/warden" target="_blank" rel="noopener">Code</a><a href="https://8bityash.vercel.app" target="_blank" rel="noopener">Yash Sharma</a></p>
+  </footer>
+</article>
+</body>
+</html>

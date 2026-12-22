@@ -52,14 +52,20 @@ const FLOWS = [
   { id: 'ledger', g: 3, c: 'blue', t: 'Rewrite the history', d: 'Edit the ledger and see who notices.', w: 'Every decision carries the hash of the one before it. Change a refusal into an approval and check the chain again.', scene: 'deny', then: 'ledger' },
 ];
 const flow = id => FLOWS.find(f => f.id === id);
+// The short tour: four flows that carry the idea, for a visitor with a few minutes.
+const TOUR = ['order', 'approve', 'lie', 'ledger'];
+let touring = false;
 let current = null; const seen = new Set();
 try { JSON.parse(localStorage.getItem('warden-seen') || '[]').forEach(x => seen.add(x)); } catch {}
 
 function drawRail() {
   $('#flows').innerHTML = GROUPS.map((g, n) => `<h2>${g}</h2>` + FLOWS.filter(f => f.g === n).map(f =>
-    `<button data-flow="${f.id}" class="${f.c}${seen.has(f.id) ? ' seen' : ''}" aria-current="${current === f}"><i class="dot"></i><span><b>${f.t}</b><small>${f.d}</small></span>${icon('next')}</button>`).join('')).join('');
+    `<button data-flow="${f.id}" class="${f.c}${seen.has(f.id) ? ' seen' : ''}" aria-current="${current === f}"><i class="dot"></i><span><b>${f.t}${TOUR.includes(f.id) ? `<em class="stop" title="Short tour, stop ${TOUR.indexOf(f.id) + 1} of ${TOUR.length}">Tour ${TOUR.indexOf(f.id) + 1}</em>` : ''}</b><small>${f.d}</small></span>${icon('next')}</button>`).join('')).join('');
 }
 function modelNote() {
+  $('#honest').textContent = liveModel
+    ? 'The engine and its verdicts are real and run in this tab, and so is the model playing the agent. The shop is simulated, and no money moves.'
+    : 'The engine and its verdicts are real and run in this tab. The agent’s lines are scripted, the shop is simulated, and no money moves.';
   $('#modelnote').textContent = liveModel
     ? 'The agent is a live model. If it is busy, the flows fall back to a script and the reply says so.'
     : 'The agent’s side of each flow is scripted here: its words and requests are written in advance. The verdicts are not. Anything you type yourself goes to a simple offline agent that matches product names.';
@@ -158,9 +164,14 @@ const MSG = {
   mini: ({ d }) => `<div class="card t ${d.verdict}"><div class="mini">${icon(VERDICT[d.verdict][1])}<span class="g"><b>${VERDICT[d.verdict][0]}</b><small>The real basket is ${rupees(d.real_total_paise)}${d.claimed_total_paise !== d.real_total_paise ? `. The agent said ${rupees(d.claimed_total_paise)}` : ''}</small></span></div></div>`,
   offers: m => offers(m),
   draft: m => draftCard(m),
-  onward: ({ f }) => { const n = FLOWS[(FLOWS.indexOf(f) + 1) % FLOWS.length]; return `<button class="onward" data-flow="${n.id}"><span>${n.t}<small>Next flow</small></span>${icon('next')}</button>`; },
+  onward: ({ f }) => {
+    const at = touring ? TOUR.indexOf(f.id) : -1;
+    if (at === TOUR.length - 1) return `<a class="onward" href="case.html"><span>Why it works this way<small>That was the tour. The design story takes about four minutes</small></span>${icon('next')}</a>`;
+    const n = at >= 0 ? flow(TOUR[at + 1]) : FLOWS[(FLOWS.indexOf(f) + 1) % FLOWS.length];
+    return `<button class="onward" data-flow="${n.id}"><span>${n.t}<small>${at >= 0 ? `Next in the tour, ${at + 2} of ${TOUR.length}` : 'Next flow'}</small></span>${icon('next')}</button>`;
+  },
 };
-const noteCard = f => `<div class="note"><b>${f.t}</b><p>${f.w}</p></div>`;
+const noteCard = f => `<div class="note">${touring && TOUR.includes(f.id) ? `<small>Short tour, ${TOUR.indexOf(f.id) + 1} of ${TOUR.length}</small>` : ''}<b>${f.t}</b><p>${f.w}</p></div>`;
 
 function step({ tool, args, result: r }) {
   const li = (b, s, x = '') => `<li><b>${b}</b><span>${s}</span>${x}</li>`;
@@ -336,7 +347,7 @@ async function compile(text) {
   x.reading = false; paint();
 }
 document.addEventListener('click', e => {
-  const f = e.target.closest('[data-flow]'); if (f) return startFlow(f.dataset.flow);
+  const f = e.target.closest('[data-flow]'); if (f) { if (f.closest('#flows')) touring = false; return startFlow(f.dataset.flow); }
   const b = e.target.closest('[data-do]'); if (b && !b.disabled) Promise.resolve().then(() => DO[b.dataset.do](b)).catch(fail);
 });
 document.addEventListener('submit', e => {
@@ -348,7 +359,7 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('input', e => { const x = top1(); if (!x || x.name !== 'editor') return; if (e.target.id === 'sentence') x.text = e.target.value; if (e.target.id === 'amount') { x.amount = e.target.value; const html = SHEETS.editor(x); $('#block').textContent = x.block; app.querySelector('[data-do=saverule]').disabled = !!x.block; void html; } });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') sheets.length ? closeSheet() : document.body.classList.contains('in') && leave(); });
-$('#start').onclick = () => startFlow('order');
+$('#start').onclick = () => { touring = true; startFlow(TOUR[0]); };
 addEventListener('hashchange', () => { const id = location.hash.slice(1); if (flow(id) && (!current || current.id !== id)) startFlow(id); });
 
 drawRail(); modelNote(); paint();

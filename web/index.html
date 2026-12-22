@@ -14,20 +14,22 @@
 <body>
 <main id="rail">
   <header>
-    <p class="brand"><svg class="i"><use href="#shield"/></svg> Warden</p>
+    <p class="brand"><svg class="i"><use href="#shield"/></svg> Warden<a class="by" href="https://8bityash.vercel.app" target="_blank" rel="noopener">by Yash Sharma</a></p>
     <h1>The agent proposes. It cannot authorise itself.</h1>
     <p class="lede">You set one rule. A shopping agent does the rest, and every basket it builds is checked against that rule. You only hear about the ones that cross a line.</p>
-    <button id="start" class="cta">Start with an ordinary order</button>
+    <button id="start" class="cta">Take the short tour<small>Four flows, about four minutes</small></button>
+    <a class="story" href="case.html">Read the design story first</a>
     <button class="second" data-do="open">Or open the app and look around</button>
     <p id="boot" role="status"><span class="bar"><i></i></span><span class="t">Starting the engine in this tab</span></p>
+    <p class="honest"><span id="honest">The engine and its verdicts are real and run in this tab. The agent’s lines are scripted, the shop is simulated, and no money moves.</span> <a href="#real">More on what is real</a></p>
   </header>
   <nav id="flows" aria-label="Flows"></nav>
-  <footer>
+  <footer id="real">
     <h2>What is real here</h2>
     <p>The engine is Warden’s own code, running in this tab. It fetches every basket, applies the rule and writes the ledger live.</p>
     <p id="modelnote"></p>
     <p>The shop is simulated, its prices are invented, and no payment is connected.</p>
-    <p class="links"><a href="https://github.com/Yasharma117/warden" target="_blank" rel="noopener">Code</a><a href="https://cap.so/s/js1hn1mfjsrptfb" target="_blank" rel="noopener">Video of the iPhone app</a><a href="https://8bityash.vercel.app" target="_blank" rel="noopener">Made by Yash Sharma</a></p>
+    <p class="links"><a href="https://github.com/Yasharma117/warden" target="_blank" rel="noopener">Code</a><a href="case.html">Design story</a><a href="https://cap.so/s/js1hn1mfjsrptfb" target="_blank" rel="noopener">Video of the iPhone app</a><a href="https://8bityash.vercel.app" target="_blank" rel="noopener">Made by Yash Sharma</a></p>
   </footer>
 </main>
 <div id="stage"><section id="phone" aria-label="Warden app"><div class="mesh" aria-hidden="true"><i></i></div><div id="app"></div></section></div>
