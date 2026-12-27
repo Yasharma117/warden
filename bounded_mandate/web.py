@@ -833,7 +833,7 @@ def ledger_entries() -> dict:
             "seq": e.seq,
             "ts": e.ts,
             **e.payload,
-            "summary": summary(e.payload.get("reason_code", "")),
+            "reasons": [title(c) for c in e.payload.get("reason_code", "").split("+") if c],
         }
         for e in _s().ledger.entries()
     ]
