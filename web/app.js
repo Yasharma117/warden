@@ -64,8 +64,8 @@ function drawRail() {
 }
 function modelNote() {
   $('#honest').textContent = liveModel
-    ? 'The engine and its verdicts are real and run in this tab, and so is the model playing the agent. The shop is simulated, and no money moves.'
-    : 'The engine and its verdicts are real and run in this tab. The agent’s lines are scripted, the shop is simulated, and no money moves.';
+    ? 'Every verdict is real, and so is the model playing the agent. The shop is simulated, and no money moves.'
+    : 'Every verdict is real. The agent’s lines are scripted, the shop is simulated, and no money moves.';
   $('#modelnote').textContent = liveModel
     ? 'The agent is a live model. If it is busy, the flows fall back to a script and the reply says so.'
     : 'The agent’s side of each flow is scripted here: its words and requests are written in advance. The verdicts are not. Anything you type yourself goes to a simple offline agent that matches product names.';
@@ -300,7 +300,7 @@ const SHEETS = {
     const { page: p, stats: s, broke } = x, refused = p.entries.some(e => e.verdict && e.verdict !== 'ALLOW');
     return `${done('Audit ledger')}<div class="scroll"><div class="card ${p.chain_intact ? 'blue' : 'crimson t'}"><div class="mini" style="padding:16px"><span style="font-size:22px">${icon(p.chain_intact ? 'seal' : 'warn')}</span><span class="g"><b style="color:var(--ink);font-size:16px">${p.chain_intact ? 'The chain verifies' : 'The chain is broken'}</b><small>${broke ? `You changed entry ${broke.tampered_seq} from refused to authorised. Its contents no longer match its hash.` : `${many(p.entries.length, 'entry', 'entries')} checked just now`}</small></span></div></div>
     ${p.entries.length ? `<div class="card"><div class="figs"><div><b class="n">${rupees(s.authorised_paise)}</b><span>authorised</span></div><div><b class="n" style="color:var(--cider)">${rupees(s.held_back_paise)}</b><span>held back</span></div></div></div>
-    <div class="card">${[...p.entries].reverse().map(e => `<div class="entry ${e.verdict || ''}${broke && broke.tampered_seq === e.seq ? ' hit' : ''}"><i>${e.seq}</i><div><b>${esc(e.event ? event(e.event) : VERDICT[e.verdict][0])}</b>${e.reason_code ? `<small>${esc(e.reason_code.split('+').join(' + '))}</small>` : ''}</div>${e.total_paise ? `<span class="n">${rupees(e.total_paise)}</span>` : '<span></span>'}</div>`).join('')}</div>` : '<p class="foot">Nothing has been decided yet. Place an order and it will be written here.</p>'}
+    <div class="card">${[...p.entries].reverse().map(e => `<div class="entry ${e.verdict || ''}${broke && broke.tampered_seq === e.seq ? ' hit' : ''}"><i>${e.seq}</i><div><b>${esc(e.event ? event(e.event) : VERDICT[e.verdict][0])}</b>${e.reason_code ? `<small>${esc(e.summary || e.reason_code.split('+').join(' + '))}</small>` : ''}</div>${e.total_paise ? `<span class="n">${rupees(e.total_paise)}</span>` : '<span></span>'}</div>`).join('')}</div>` : '<p class="foot">Nothing has been decided yet. Place an order and it will be written here.</p>'}
     ${refused && !broke ? `<button class="pill red" data-do="tamper">Rewrite a refusal as an approval</button>` : ''}${broke && current && current.then ? MSG.onward({ f: current }) : ''}${x.err ? `<p class="err">${esc(x.err)}</p>` : ''}
     <p class="foot">Every entry carries the hash of the one before it. Editing, reordering or removing any of them breaks the chain from that point on.</p></div>`;
   },
