@@ -828,7 +828,15 @@ def order_page() -> str:
 @app.get("/api/ledger")
 def ledger_entries() -> dict:
     """The audit trail, and whether the chain still verifies."""
-    rows = [{"seq": e.seq, "ts": e.ts, **e.payload} for e in _s().ledger.entries()]
+    rows = [
+        {
+            "seq": e.seq,
+            "ts": e.ts,
+            **e.payload,
+            "reasons": [title(c) for c in e.payload.get("reason_code", "").split("+") if c],
+        }
+        for e in _s().ledger.entries()
+    ]
     try:
         _s().ledger.verify()
         intact = True

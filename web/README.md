@@ -5,6 +5,10 @@ browser, on Pyodide. Live at https://warden-rust.vercel.app (Vercel project `war
 root directory `web/`, no build step).
 
 - `index.html`, `app.js`, `style.css`: the app, ported from the SwiftUI views in `ios/`.
+  The landing column offers a short tour (four flows) before the full list of sixteen.
+- `case.html`, `case.css`: the design story, a four-minute read for someone seeing
+  Warden cold. Its figures (tests, attacks) come from CI and the attack table in the
+  root README; update them together. `img/case/` holds copies of `docs/img/`.
 - `worker.js`: boots Python in a Web Worker and answers the same `/api/*` routes
   `bounded_mandate/web.py` serves to the iOS app, without a network hop.
 - `engine.json`: the `bounded_mandate/` sources, plus `boot.py` (the in-browser
